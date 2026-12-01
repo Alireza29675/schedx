@@ -142,6 +142,9 @@ schedx setup --list    # show what's installed and its version
 Both paths write the same canonical skill (`skills/schedx/`). See the
 [skill reference](skills/schedx/reference.md) for everything the agent learns.
 
+For an interactive schedules dialog in the OpenCode V2 terminal, see the
+[SchedX TUI plugin](integrations/opencode/README.md).
+
 ## Why I Built This
 
 AI agents are great at doing things right now. But most real work happens over

@@ -1,0 +1,30 @@
+{
+  "name": "opencode-schedx",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./tui": "./src/tui.tsx"
+  },
+  "scripts": {
+    "check": "tsc --noEmit",
+    "test": "node --test test/*.test.ts",
+    "smoke": "python3 test/tui_smoke.py"
+  },
+  "dependencies": {
+    "@opencode/plugin": "2.4.3"
+  },
+  "peerDependencies": {
+    "@opentui/core": ">=0.8.0",
+    "@opentui/solid": ">=0.8.0",
+    "solid-js": ">=1.9.0"
+  },
+  "devDependencies": {
+    "@opencode/theme": "2.4.3",
+    "@opentui/core": "0.9.9",
+    "@opentui/solid": "0.9.9",
+    "@types/node": "24.12.2",
+    "solid-js": "1.9.17",
+    "typescript": "5.9.3"
+  }
+}
