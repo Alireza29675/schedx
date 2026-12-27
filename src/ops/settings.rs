@@ -11,6 +11,7 @@ use crate::fail;
 use crate::model::config::AppConfig;
 use crate::store::config::{load_config, update_config};
 use crate::store::paths;
+use crate::util::redact::redact_command;
 
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -127,7 +128,7 @@ fn find(key: &str) -> Result<&'static Setting> {
     Ok(setting)
 }
 
-/// A setting with its current value; `null` means unset.
+/// A setting with its current value, secrets hidden; `null` means unset.
 #[derive(Debug, Serialize)]
 pub struct CurrentSetting {
     #[serde(flatten)]
@@ -153,14 +154,13 @@ pub fn get(key: &str) -> Result<Value> {
 }
 
 fn value_in(config: &Map<String, Value>, setting: &Setting) -> Value {
-    // Serialization leaves out what is false or unset.
-    config
-        .get(setting.key)
-        .cloned()
-        .unwrap_or(match setting.kind {
-            Kind::Boolean => Value::Bool(false),
-            _ => Value::Null,
-        })
+    match config.get(setting.key) {
+        Some(Value::String(text)) => redact_command(text).into(),
+        Some(value) => value.clone(),
+        // Serialization leaves out what is false or unset.
+        None if matches!(setting.kind, Kind::Boolean) => false.into(),
+        None => Value::Null,
+    }
 }
 
 /// Set a value given as text. `None` goes back to the default.

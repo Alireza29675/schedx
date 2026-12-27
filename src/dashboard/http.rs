@@ -5,13 +5,14 @@ use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_CONNECTIONS: usize = 64;
 const MAX_HEADERS: usize = 64;
 const MAX_HEAD_BYTES: usize = 32 * 1024;
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
-/// Browsers open connections ahead of need and leave them silent.
+/// For a whole request: browsers open connections ahead of need and leave
+/// them silent.
 const PATIENCE: Duration = Duration::from_secs(10);
 
 pub struct Request {
@@ -37,10 +38,11 @@ pub struct Response {
     pub content: Vec<u8>,
 }
 
-/// Answer requests in background threads until the process ends.
+/// Answer requests in background threads until the process ends. For what is
+/// no valid request, the handler gets the reason.
 pub fn serve(
     listener: TcpListener,
-    handler: impl Fn(&Request) -> Response + Send + Sync + 'static,
+    handler: impl Fn(Result<&Request, &str>) -> Response + Send + Sync + 'static,
 ) {
     let handler = Arc::new(handler);
     let open = Arc::new(AtomicUsize::new(0));
@@ -83,20 +85,39 @@ impl Drop for Slot {
     }
 }
 
-fn answer(mut stream: TcpStream, handler: &impl Fn(&Request) -> Response) -> io::Result<()> {
-    stream.set_read_timeout(Some(PATIENCE))?;
+fn answer(
+    mut stream: TcpStream,
+    handler: &impl Fn(Result<&Request, &str>) -> Response,
+) -> io::Result<()> {
     stream.set_write_timeout(Some(PATIENCE))?;
-    let response = match read_request(&mut stream) {
-        Ok(request) => handler(&request),
-        Err(e) if e.kind() == io::ErrorKind::InvalidData => Response {
-            status: 400,
-            headers: Vec::new(),
-            content: e.to_string().into_bytes(),
-        },
+    let mut incoming = Hurried {
+        stream: &stream,
+        deadline: Instant::now() + PATIENCE,
+    };
+    let response = match read_request(&mut incoming) {
+        Ok(request) => handler(Ok(&request)),
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => handler(Err(&e.to_string())),
         Err(e) => return Err(e),
     };
     write_response(&mut stream, &response)?;
     stream.shutdown(Shutdown::Write)
+}
+
+/// Reads until a deadline. A timeout alone would start anew with each byte.
+struct Hurried<'a> {
+    stream: &'a TcpStream,
+    deadline: Instant,
+}
+
+impl Read for Hurried<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.stream.set_read_timeout(Some(left))?;
+        self.stream.read(buffer)
+    }
 }
 
 fn invalid(message: &str) -> io::Error {

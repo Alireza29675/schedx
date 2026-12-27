@@ -29,8 +29,7 @@ export function jobPage(id) {
     async refresh() {
       const job = await get(url(['jobs', id]));
       const { runs, total } = await get(url(['runs'], { job: job.id, limit: CHARTED_RUNS }));
-      const { next_run_readable, last_run_at_readable, ...shown } = job;
-      if (changed.job(shown)) {
+      if (changed.job(job)) {
         document.title = `${jobName(job)} · schedx`;
         replace(top, header(job), problems(job), tiles(job), definition(job));
       }

@@ -4,9 +4,12 @@
 //! dashboard, so all three accept and refuse the same things.
 
 use std::collections::BTreeMap;
+use std::fmt;
+use std::marker::PhantomData;
 use std::path::Path;
 
 use serde::Deserialize;
+use serde::de::{Deserializer, Error as _, MapAccess, Visitor};
 
 use crate::error::{self, Kind};
 use crate::manifest::{Manifest, env};
@@ -47,7 +50,7 @@ impl ManifestIssue {
 struct RawManifest {
     name: Option<String>,
     defaults: Option<RawDefaults>,
-    jobs: BTreeMap<String, RawJob>,
+    jobs: UniqueMap<RawJob>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -68,16 +71,48 @@ struct RawJob {
     workdir: Option<String>,
     agent: Option<String>,
     method: Option<String>,
-    headers: Option<BTreeMap<String, String>>,
+    headers: Option<UniqueMap<String>>,
     body: Option<String>,
     timeout: Option<RawDuration>,
     tags: Option<Vec<String>>,
-    env: Option<BTreeMap<String, String>>,
+    env: Option<UniqueMap<String>>,
     retries: Option<u32>,
     retry_delay: Option<RawDuration>,
     paused: Option<bool>,
     on_failure: Option<String>,
     on_failure_shell: Option<bool>,
+}
+
+/// A map that refuses to have a key twice; by default the last one would win
+/// and the others vanish without a word.
+#[derive(Debug)]
+struct UniqueMap<V>(BTreeMap<String, V>);
+
+impl<'de, V: Deserialize<'de>> Deserialize<'de> for UniqueMap<V> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Entries<V>(PhantomData<V>);
+
+        impl<'de, V: Deserialize<'de>> Visitor<'de> for Entries<V> {
+            type Value = UniqueMap<V>;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a map")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Self::Value, A::Error> {
+                let mut map = BTreeMap::new();
+                while let Some((key, value)) = entries.next_entry::<String, V>()? {
+                    if map.contains_key(&key) {
+                        return Err(A::Error::custom(format!("'{key}' occurs twice")));
+                    }
+                    map.insert(key, value);
+                }
+                Ok(UniqueMap(map))
+            }
+        }
+
+        deserializer.deserialize_map(Entries(PhantomData))
+    }
 }
 
 /// A duration: plain seconds (`90`) or text (`1h30m`).
@@ -134,7 +169,7 @@ pub fn load_manifest(
     };
 
     let mut jobs = BTreeMap::new();
-    for (job_name, raw_job) in raw.jobs {
+    for (job_name, raw_job) in raw.jobs.0 {
         let context = format!("jobs.{job_name}");
         if !is_valid_manifest_name(&job_name) {
             issues.push(ManifestIssue::new(
@@ -274,10 +309,10 @@ impl JobBuilder<'_> {
             ..JobInput::default()
         };
         let method = text(raw.method);
-        input.headers = raw.headers.map(|headers| expander.expand_values(headers));
+        input.headers = raw.headers.map(|headers| expander.expand_values(headers.0));
         input.env = raw
             .env
-            .map(|vars| expander.expand_values(vars).into_iter().collect());
+            .map(|vars| expander.expand_values(vars.0).into_iter().collect());
         input.tags = raw
             .tags
             .or_else(|| self.defaults.tags.clone())

@@ -184,15 +184,11 @@ pub fn pause(id_or_name: &str) -> Result<Job> {
     })
 }
 
-/// Continue a paused job. Runs missed in the meantime are not made up for.
 pub fn resume(id_or_name: &str) -> Result<Job> {
     modify(id_or_name, |job| match job.status {
         JobStatus::Active => Ok(()),
         JobStatus::Paused => {
-            job.status = JobStatus::Active;
-            if !job.is_one_shot() {
-                job.last_scheduled_at = Some(Utc::now());
-            }
+            job.resume(Utc::now());
             Ok(())
         }
         done => fail!(

@@ -49,12 +49,13 @@ pub enum Ending {
 }
 
 /// Run a command to its end with output going to the log. A zero timeout
-/// means no limit.
+/// means no limit. `on_start` gets the process id.
 pub fn run(
     mut cmd: Command,
     stdin: Option<String>,
     timeout: Duration,
     log: &mut RunLog,
+    on_start: impl FnOnce(u32),
 ) -> Result<Ending> {
     cmd.stdout(Stdio::from(log.handle()?));
     cmd.stderr(Stdio::from(log.handle()?));
@@ -69,6 +70,8 @@ pub fn run(
     let mut child = cmd
         .spawn()
         .with_context(|| format!("could not start '{}'", cmd.get_program().to_string_lossy()))?;
+
+    on_start(child.id());
 
     if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
         // On its own thread, since a child that does not read would block
@@ -109,32 +112,60 @@ fn exit_code(status: std::process::ExitStatus) -> i32 {
     status.code().unwrap_or(-1)
 }
 
-/// SIGTERM the whole process group, then SIGKILL whatever is left.
 fn terminate(child: &mut Child) {
-    signal_group(child, false);
-    let deadline = Instant::now() + KILL_GRACE;
-    while Instant::now() < deadline {
-        if !matches!(child.try_wait(), Ok(None)) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    signal_group(child, true);
+    let pid = child.id();
+    // Without being waited for, a dead child still counts as a member.
+    end_group(pid, || {
+        child.try_wait().ok();
+    });
     child.kill().ok();
     child.wait().ok();
 }
 
+/// SIGTERM a whole process group, then SIGKILL whatever is left of it after
+/// a while. `reap` is called again and again in between.
 #[cfg(unix)]
-fn signal_group(child: &Child, force: bool) {
-    if let Ok(pid @ 1..) = i32::try_from(child.id()) {
-        let signal = if force { libc::SIGKILL } else { libc::SIGTERM };
-        // SAFETY: plain syscall; the child leads its own process group.
-        unsafe { libc::kill(-pid, signal) };
+pub fn end_group(leader: u32, mut reap: impl FnMut()) {
+    let Ok(group @ 2..) = i32::try_from(leader) else {
+        return;
+    };
+    // SAFETY: plain syscall without memory access. Signal 0 only checks
+    // whether there is anyone to signal.
+    let signal = |signal: i32| unsafe { libc::kill(-group, signal) } == 0;
+    signal(libc::SIGTERM);
+    let deadline = Instant::now() + KILL_GRACE;
+    while Instant::now() < deadline {
+        reap();
+        if !signal(0) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
+    signal(libc::SIGKILL);
 }
 
 #[cfg(not(unix))]
-fn signal_group(_child: &Child, _force: bool) {}
+pub fn end_group(_leader: u32, _reap: impl FnMut()) {}
+
+/// When a process started, in whatever form the system tells it. `None` if
+/// there is no such process.
+#[cfg(target_os = "linux")]
+pub fn start_mark(pid: u32) -> Option<String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // Field 22, counted from behind the program name, which may hold spaces.
+    let (_, after_name) = stat.rsplit_once(')')?;
+    after_name.split_whitespace().nth(19).map(str::to_string)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn start_mark(pid: u32) -> Option<String> {
+    let output = Command::new("ps")
+        .args(["-o", "lstart=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    let started = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!started.is_empty()).then_some(started)
+}
 
 /// Ask another schedx process to stop the run it is executing.
 #[cfg(unix)]

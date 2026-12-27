@@ -22,7 +22,10 @@ use cli::{Cli, Commands};
 use commands::{agent, config, jobs, manifests, monitor, runs, scheduler, setup};
 
 fn main() -> ExitCode {
-    let Cli { command, json } = Cli::parse();
+    let Cli { command, json } = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) => return report_misuse(&e),
+    };
     let show_update_hint = !matches!(
         command,
         Commands::Dispatch { .. }
@@ -137,6 +140,18 @@ fn is_broken_pipe(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<std::io::Error>()
         .is_some_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe)
+}
+
+/// Wrong arguments, or a request for help.
+fn report_misuse(error: &clap::Error) -> ExitCode {
+    let wants_json = std::env::args().any(|arg| arg == "--json");
+    if !error.use_stderr() || !wants_json {
+        error.print().ok();
+        return ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(1));
+    }
+    let message = error.to_string();
+    let message = message.trim_start_matches("error: ").trim_end();
+    report_error(&error::new(error::Kind::Usage, message), true)
 }
 
 fn report_error(error: &anyhow::Error, json: bool) -> ExitCode {

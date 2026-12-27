@@ -2,7 +2,8 @@
 
 mod helpers;
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
 
 use helpers::{Running, TestEnv, wait_for};
 use serde_json::{Value, json};
@@ -219,4 +220,67 @@ fn settings_agents_and_health_are_available() {
 
     assert!(dashboard.get("health").is_array());
     assert_eq!(dashboard.get("manifests"), json!([]));
+}
+
+#[test]
+fn hidden_secrets_survive_an_edit() {
+    let dashboard = Dashboard::start(&[]);
+    let input = json!({
+        "schedule": "every 1h",
+        "command": "true",
+        "env": { "DATABASE_URL": "postgres://bob:s3cret@db/x", "API_TOKEN": "s3cret" },
+    });
+    let job = dashboard.ok("POST", "jobs", &input);
+    assert!(!job.to_string().contains("s3cret"), "{job}");
+
+    let path = format!("jobs/{}", job["id"].as_str().unwrap());
+    let mut env = job["env"].clone();
+    env["LEVEL"] = "debug".into();
+    dashboard.ok("PATCH", &path, &json!({ "env": env }));
+    let saved = &dashboard.env.saved_state()["jobs"][job["id"].as_str().unwrap()]["env"];
+    assert_eq!(saved["DATABASE_URL"], "postgres://bob:s3cret@db/x");
+    assert_eq!(saved["API_TOKEN"], "s3cret");
+    assert_eq!(saved["LEVEL"], "debug");
+}
+
+#[test]
+fn a_placeholder_is_never_saved() {
+    let dashboard = Dashboard::start(&[]);
+    let input = json!({ "schedule": "every 1h", "url": "https://bob:s3cret@example.com/a" });
+    let job = dashboard.ok("POST", "jobs", &input);
+    let path = format!("jobs/{}", job["id"].as_str().unwrap());
+    let shown = format!("{}?v=2", job["action"]["url"].as_str().unwrap());
+    let (status, _) = dashboard.api("PATCH", &path, &json!({ "url": shown }));
+    assert_eq!(status, 400);
+}
+
+#[test]
+fn a_running_dashboard_is_found_but_a_stranger_never_sees_the_token() {
+    let dashboard = Dashboard::start(&[]);
+    let port = dashboard.base.rsplit(':').next().unwrap();
+    let url = dashboard
+        .env
+        .run(&["dashboard", "--port", port, "--no-open"]);
+    assert!(url.contains(&dashboard.token));
+    let read_only = ["dashboard", "--port", port, "--no-open", "--read-only"];
+    dashboard.env.cmd().args(read_only).assert().code(2);
+
+    let stranger = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = stranger.local_addr().unwrap().port().to_string();
+    let args = ["dashboard", "--port", &port, "--no-open"];
+    dashboard.env.cmd().args(args).assert().failure();
+    stranger.set_nonblocking(true).unwrap();
+    assert!(stranger.accept().is_err(), "it was contacted");
+}
+
+#[test]
+fn invalid_requests_get_a_json_answer() {
+    let dashboard = Dashboard::start(&[]);
+    let address = dashboard.base.trim_start_matches("http://");
+    let mut stream = TcpStream::connect(address).unwrap();
+    let head = "POST /api/jobs HTTP/1.1\r\nContent-Length: 99999999\r\n\r\n";
+    stream.write_all(head.as_bytes()).unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    assert!(answer.contains(r#""code":"usage""#), "{answer}");
 }

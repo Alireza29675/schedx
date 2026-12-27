@@ -30,11 +30,21 @@ export function runPage(jobId, runId) {
 
 /** Append output until the run has ended or the page is left. */
 async function followLog(path, output, earlier, page) {
+  const pause = () => new Promise((resolve) => setTimeout(resolve, FOLLOW_MS));
   let position;
-  for (;;) {
-    const piece = await get(position === undefined ? path : `${path}?offset=${position}`).catch(
-      (error) => ({ content: error.message, start: 0, end: 0, more: false, running: false }),
-    );
+  while (position === undefined || page.isConnected) {
+    let piece;
+    try {
+      piece = await get(position === undefined ? path : `${path}?offset=${position}`);
+    } catch (error) {
+      if (error.code !== 'offline') {
+        output.append(error.message);
+        return;
+      }
+      // Go on where we were, once the server is back.
+      await pause();
+      continue;
+    }
     if (position === undefined) earlier.hidden = piece.start === 0;
     // schedx cut the log because it became too long; it starts over.
     if (position !== undefined && piece.start < position) output.textContent = '';
@@ -45,8 +55,8 @@ async function followLog(path, output, earlier, page) {
       if (atEnd) output.scrollTop = output.scrollHeight;
     }
     if (piece.more) continue;
-    if (!piece.running || !page.isConnected) break;
-    await new Promise((resolve) => setTimeout(resolve, FOLLOW_MS));
+    if (!piece.running) break;
+    await pause();
   }
   if (!output.textContent) replace(output, h('span', { class: 'muted' }, 'The run printed nothing.'));
 }

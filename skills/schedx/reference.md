@@ -32,7 +32,7 @@ reads `SCHEDX_VERSION` (default: the latest) and `SCHEDX_INSTALL_DIR` (default:
 | Write | Meaning |
 |-------|---------|
 | `every 15m`, `every 90m`, `every 10s` | An interval. Units: `s`, `m`, `h`, `d`, `w`; combine them as in `1h30m` |
-| `hourly`, `daily`, `weekly`, `monthly` | At minute 0; at midnight; Monday; the 1st |
+| `hourly`, `daily`, `weekly`, `monthly` | At minute 0; at midnight; Sunday; the 1st |
 | `every day at 9am`, `daily at 18:30` | Every day at a time |
 | `weekdays at 9am`, `every weekend at 10am` | Monday to Friday; Saturday and Sunday |
 | `every monday at 10am`, `every mon and thu at 18:00` | On certain days |
@@ -120,7 +120,8 @@ Shows one job in detail. `schedx get` is the same.
 ### `schedx edit`
 
 Takes the options of `add`, plus `--schedule`. What you do not mention stays as
-it is, and an empty value clears a property:
+it is, and an empty value clears a property. Options that can be repeated
+(`--env`, `--header`, `--tag`) replace the whole list:
 
 ```bash
 schedx edit backup --schedule "every day at 3am" --timeout 1h
@@ -401,7 +402,7 @@ turns off the daily check for a new version.
 | `failed` | Another exit code or answer |
 | `timeout` | Stopped at its time limit |
 | `internal_error` | It could not start, or disappeared (a crash or a reboot) |
-| `cancelled` | Stopped with `schedx stop` or by a shutdown |
+| `cancelled` | Stopped with `schedx stop` |
 | `skipped_overlap` | The previous run was still going |
 
 A run that ends with `failed`, `timeout`, or `internal_error` is tried again if
@@ -428,7 +429,7 @@ are made by schedx from `jobs.json`; the system only provides the heartbeat.
 - **Overlaps**: a job never runs twice at the same time. The second run is
   recorded as `skipped_overlap`.
 - **Crashes**: a run that disappears is recorded as `internal_error`. A one-time
-  job is then tried again, up to three times.
+  job is then tried again, with at most three attempts in total.
 - **After logging out** on Linux, user services stop unless lingering is on.
   schedx turns it on if it may; otherwise `schedx doctor` tells you the command.
 

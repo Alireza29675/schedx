@@ -1,6 +1,6 @@
 // The dialog to create or change a job.
 
-import { api, get, post, url } from './api.js';
+import { api, get, newestOnly, post, url } from './api.js';
 import { h, replace } from './dom.js';
 import { formatShortDateTime } from './format.js';
 import { button, segmented, toast } from './widgets.js';
@@ -24,8 +24,8 @@ const PREVIEW_DELAY_MS = 250;
 
 /** 'KEY=value' lines and back. A line without a separator is a mistake. */
 const environment = {
-  toText: (env) => Object.entries(env).map(([key, value]) => `${key}=${value}`).join('\n'),
-  parse: (text) => Object.fromEntries(parseLines(text, '=')),
+  toText: (env) => Object.entries(env).map(([key, value]) => `${key}=${quote(value)}`).join('\n'),
+  parse: (text) => Object.fromEntries(parseLines(text, '=').map(([key, value]) => [key, unquote(value)])),
 };
 const headerLines = {
   toText: (headers) => headers.map(([key, value]) => `${key}: ${value}`).join('\n'),
@@ -35,8 +35,26 @@ const tagList = {
   toText: (tags) => tags.join(', '),
   parse: (text) => text.split(',').map((tag) => tag.trim()).filter(Boolean),
 };
-const asNumber = { toText: String, parse: Number };
+const asNumber = {
+  toText: String,
+  parse: (text) => {
+    if (!text) throw new Error('Enter a number instead of leaving the field empty.');
+    return Number(text);
+  },
+};
 const asText = { toText: (value) => value ?? '', parse: (text) => text };
+
+/** Values of several lines go on one, as "a\nb". */
+const quote = (value) => (/^"|\n/.test(value) ? JSON.stringify(value) : value);
+
+function unquote(value) {
+  if (!/^".*"$/.test(value)) return value;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return value;
+  }
+}
 
 function parseLines(text, separator) {
   return text
@@ -70,7 +88,7 @@ const MORE_FIELDS = [
   { name: 'retries', label: 'Retries after a failure', number: true },
   { name: 'retry_delay_seconds', label: 'Seconds before the first retry', number: true, hint: 'Doubles with each retry' },
   { name: 'env', label: 'Environment variables', kinds: ['run', 'prompt'], lines: 2, format: environment, placeholder: 'LOG_LEVEL=debug' },
-  { name: 'on_failure', label: 'Command to run on failure', placeholder: 'notify-send "It failed"' },
+  { name: 'on_failure', label: 'Command to run on failure', lines: 1, placeholder: 'notify-send "It failed"' },
   { name: 'on_failure_shell', label: 'Run the failure command in a shell', toggle: '' },
   { name: 'tags', label: 'Tags', format: tagList, placeholder: 'work, backup' },
 ];
@@ -103,9 +121,11 @@ export async function openJobForm(job) {
   showFieldsOfKind();
 
   const errorBox = h('div', { class: 'callout critical', role: 'alert', hidden: true });
+  const submitButton = h('button', { type: 'submit', class: 'button primary' }, job ? 'Save' : 'Add job');
   const submit = async (event) => {
     event.preventDefault();
     errorBox.hidden = true;
+    submitButton.disabled = true;
     try {
       const input = collectInput(fields, job);
       const saved = job
@@ -118,6 +138,8 @@ export async function openJobForm(job) {
       errorBox.textContent = error.message;
       errorBox.hidden = false;
       errorBox.scrollIntoView({ block: 'nearest' });
+    } finally {
+      submitButton.disabled = false;
     }
   };
 
@@ -145,7 +167,7 @@ export async function openJobForm(job) {
         'div',
         { class: 'dialog-actions' },
         button('Cancel', () => dialog.close()),
-        h('button', { type: 'submit', class: 'button primary' }, job ? 'Save' : 'Add job'),
+        submitButton,
       ),
     ),
   );
@@ -197,6 +219,7 @@ function createInput(field, id, value, agents) {
   const common = { id, placeholder: field.placeholder, required: field.required };
   if (field.agents) {
     const options = [['', 'Default agent'], ...agents.map((agent) => [agent.name, agent.name])];
+    if (!options.some(([key]) => key === value)) options.push([value, `${value} (not found)`]);
     return h('select', { id }, options.map(([key, label]) => h('option', { value: key, selected: key === value }, label)));
   }
   if (field.choices) {
@@ -211,28 +234,21 @@ function createInput(field, id, value, agents) {
 function createScheduleField(job) {
   const preview = h('div', { class: 'schedule-preview', 'aria-live': 'polite' });
   let timer;
-  let latest = 0;
-  const showPreview = async () => {
-    const request = ++latest;
+  const describe = async () => {
     const text = input.value.trim();
-    let content = 'In plain words or as a cron expression.';
-    let failed = false;
-    if (text) {
-      try {
-        const { schedule, next_runs: next } = await get(url(['preview'], { schedule: text }));
-        content = next.length
-          ? `${schedule}. Next: ${next.slice(0, 3).map(formatShortDateTime).join(' · ')}`
-          : `${schedule}. This matches no date.`;
-      } catch (error) {
-        content = error.message;
-        failed = true;
-      }
+    if (!text) return { message: 'In plain words or as a cron expression.' };
+    try {
+      const { schedule, next_runs: next } = await get(url(['preview'], { schedule: text }));
+      const times = next.slice(0, 3).map(formatShortDateTime).join(' · ');
+      return { message: `${schedule}. ${times ? `Next: ${times}` : 'This matches no date.'}` };
+    } catch (error) {
+      return { message: error.message, invalid: true };
     }
-    // A slow answer must not replace a newer one.
-    if (request !== latest) return;
-    preview.classList.toggle('invalid', failed);
-    replace(preview, content);
   };
+  const showPreview = newestOnly(describe, ({ message, invalid = false }) => {
+    preview.classList.toggle('invalid', invalid);
+    replace(preview, message);
+  });
   const schedulePreview = () => {
     clearTimeout(timer);
     timer = setTimeout(showPreview, PREVIEW_DELAY_MS);

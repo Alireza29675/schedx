@@ -8,6 +8,7 @@ use super::api::{self, ApiRequest, Context};
 use super::auth::Auth;
 use super::history_cache::HistoryCache;
 use super::http::{self, Request, Response};
+use crate::engine::lock::FileLock;
 use crate::error::{self, Kind, kind_of};
 
 const SECURITY_HEADERS: [(&str, &str); 5] = [
@@ -63,6 +64,8 @@ pub struct Server {
     context: Arc<Context>,
     base_url: String,
     local: bool,
+    /// Shows other schedx processes that it is us who listen here.
+    _lock: Option<FileLock>,
 }
 
 impl Server {
@@ -74,8 +77,8 @@ impl Server {
         } = options;
         let listener = TcpListener::bind((host.as_str(), port))
             .with_context(|| format!("cannot serve the dashboard at {host}:{port}"))?;
-        // Differs from the wanted port when that is 0.
-        let port = listener.local_addr()?.port();
+        // The port differs from the wanted one when that is 0.
+        let address = listener.local_addr()?;
 
         let local = is_loopback(&host);
         let context = Arc::new(Context {
@@ -87,8 +90,9 @@ impl Server {
         http::serve(listener, move |request| respond(request, &shared, local));
         Ok(Self {
             context,
-            base_url: base_url(&host, port),
+            base_url: base_url(&host, address.port()),
             local,
+            _lock: FileLock::try_dashboard(address)?,
         })
     }
 
@@ -119,7 +123,11 @@ fn is_loopback(host: &str) -> bool {
     host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-fn respond(request: &Request, context: &Context, local: bool) -> Response {
+fn respond(request: Result<&Request, &str>, context: &Context, local: bool) -> Response {
+    let request = match request {
+        Ok(request) => request,
+        Err(message) => return error_response(&error::new(Kind::Usage, message)),
+    };
     if local && !names_this_computer(request) {
         // Another site's name that was made to point here (DNS rebinding).
         return error_response(&error::new(Kind::Security, "Unexpected host name."));

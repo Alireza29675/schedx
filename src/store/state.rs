@@ -1,8 +1,9 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
+use serde::Deserialize;
 
 use super::atomic::atomic_write_json;
 use super::{backup, paths};
@@ -17,22 +18,52 @@ pub fn load_state() -> Result<JobState> {
     if !path.exists() {
         return Ok(JobState::default());
     }
-    let data =
-        fs::read_to_string(&path).with_context(|| format!("failed to read {}", path.display()))?;
-    let state: JobState = serde_json::from_str(&data).with_context(|| {
-        format!(
-            "{} is damaged. Run 'schedx doctor --fix' to restore the last good snapshot",
+    match read_state(&path)? {
+        Content::Jobs(state) => Ok(state),
+        Content::Newer(version) => bail!(
+            "{} was written by a newer schedx (schema {version}). Run 'schedx upgrade'.",
             path.display()
-        )
-    })?;
-    if state.schema_version > CURRENT_SCHEMA_VERSION {
-        bail!(
-            "{} was written by a newer schedx (schema {}). Run 'schedx upgrade'.",
-            path.display(),
-            state.schema_version
-        );
+        ),
+        Content::Damaged(e) => Err(e).with_context(|| {
+            format!(
+                "{} is damaged. Run 'schedx doctor --fix' to restore the last good snapshot",
+                path.display()
+            )
+        }),
     }
-    Ok(state)
+}
+
+/// Is there a `jobs.json` that makes no sense to any version of schedx?
+pub fn is_damaged() -> Result<bool> {
+    let path = paths::jobs_file()?;
+    Ok(path.exists() && matches!(read_state(&path)?, Content::Damaged(_)))
+}
+
+/// What a file of job definitions turns out to hold.
+pub enum Content {
+    Jobs(JobState),
+    /// The schema version of a newer schedx.
+    Newer(u32),
+    Damaged(serde_json::Error),
+}
+
+pub fn read_state(path: &Path) -> Result<Content> {
+    #[derive(Deserialize)]
+    struct Version {
+        schema_version: u32,
+    }
+
+    let data = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
+    // The version comes first: a newer file may not parse as ours.
+    if let Ok(Version { schema_version }) = serde_json::from_slice(&data) {
+        if schema_version > CURRENT_SCHEMA_VERSION {
+            return Ok(Content::Newer(schema_version));
+        }
+    }
+    Ok(match serde_json::from_slice(&data) {
+        Ok(state) => Content::Jobs(state),
+        Err(e) => Content::Damaged(e),
+    })
 }
 
 /// Save the job state atomically, snapshotting it when definitions changed.
@@ -70,6 +101,7 @@ fn definitions(state: &JobState) -> Vec<Option<String>> {
             job.in_flight = None;
             job.completed_at = None;
             job.consecutive_failures = 0;
+            job.lost_runs = 0;
             serde_json::to_string(&job).ok()
         })
         .collect()
@@ -98,7 +130,7 @@ pub struct Restored {
     pub damaged_copy: PathBuf,
 }
 
-/// Replace an unreadable `jobs.json` with the newest good snapshot. The
+/// Replace a damaged `jobs.json` with the newest good snapshot. The
 /// damaged file is kept next to it. Runs missed since the snapshot are not
 /// replayed, and one-shots that already ran stay done.
 pub fn restore_damaged_state(now: DateTime<Utc>) -> Result<Restored> {

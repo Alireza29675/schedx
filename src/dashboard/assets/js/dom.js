@@ -32,23 +32,36 @@ function append(element, children) {
 }
 
 /**
- * Replace the content of an element. An element inside that has the focus
- * hands it over to its successor with the same `data-focus`.
+ * What makes a control the same one after its surroundings were built anew.
+ * `data-focus` is for those whose label changes.
+ */
+const identity = (control) =>
+  control.dataset.focus ?? control.getAttribute('href') ?? control.getAttribute('aria-label');
+
+/**
+ * Replace the content of an element. A control inside that has the focus
+ * hands it over to its successor.
  */
 export function replace(element, ...children) {
-  const key = element.contains(document.activeElement)
-    ? document.activeElement.dataset.focus
-    : undefined;
+  const focused = element.contains(document.activeElement) && document.activeElement;
+  const key = focused && focused !== element && identity(focused);
   element.replaceChildren();
   append(element, children);
-  if (key) element.querySelector(`[data-focus="${CSS.escape(key)}"]`)?.focus();
+  if (!key) return;
+  const successors = [...element.querySelectorAll(focused.localName)];
+  successors.find((control) => identity(control) === key)?.focus({ preventScroll: true });
 }
 
-/** Returns a function that says whether a value differs from the last one. */
+/**
+ * Returns a function that says whether a value differs from the last one,
+ * apart from texts such as '3m ago', which change by themselves.
+ */
 export function changeDetector() {
   let last;
   return (value) => {
-    const current = JSON.stringify(value);
+    const current = JSON.stringify(value, (key, entry) =>
+      key.endsWith('_readable') ? undefined : entry,
+    );
     const changed = current !== last;
     last = current;
     return changed;

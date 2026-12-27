@@ -30,6 +30,7 @@ Whoever can use the dashboard can run commands as you. Therefore:
 - it runs only while `schedx dashboard` or `schedx daemon --dashboard` does, and listens on `127.0.0.1` unless you pass `--host`
 - every API request needs a random token, sent in a header and never in a cookie, so other websites cannot act through your browser. The token is in `dashboard-token` in the data directory; delete the file and restart to replace it
 - the browser is opened with a code that works once and expires, so that the token does not appear in the process list
+- `schedx dashboard` talks to a dashboard that is already running only if that one holds a lock in your data directory, so another user's program on the same port never sees the token
 - requests under another host name are refused, which defeats DNS rebinding
 - all output is shown as text, and a strict content security policy forbids inline and foreign scripts
 

@@ -170,6 +170,11 @@ main {
   outline: none;
 }
 
+/* Focused on navigation, only to continue from there. */
+main:focus {
+  outline: none;
+}
+
 main > div {
   display: grid;
   gap: 18px;

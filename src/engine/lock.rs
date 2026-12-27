@@ -1,4 +1,5 @@
 use std::fs::{self, File, OpenOptions};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -34,6 +35,17 @@ impl FileLock {
         Self::try_acquire(&paths::locks_dir()?.join("daemon.lock"))
     }
 
+    /// Held by the dashboard at this address. `None` if there is one already.
+    pub fn try_dashboard(address: SocketAddr) -> Result<Option<Self>> {
+        Self::try_acquire(&paths::dashboard_lock_path(address)?)
+    }
+
+    /// Does a dashboard of this data directory listen at the address? Unlike
+    /// an answer from there, this cannot be faked by another user's program.
+    pub fn is_dashboard_locked(address: SocketAddr) -> bool {
+        paths::dashboard_lock_path(address).is_ok_and(|path| is_locked(&path))
+    }
+
     /// One run per job. `None` if the job is running.
     pub fn try_job(job_id: &str) -> Result<Option<Self>> {
         Self::try_acquire(&paths::job_lock_path(job_id)?)
@@ -54,16 +66,9 @@ impl FileLock {
         }
     }
 
-    /// Is a run of this job in progress? Uses a shared lock, so concurrent
-    /// checks do not see each other.
+    /// Is a run of this job in progress?
     pub fn is_job_locked(job_id: &str) -> bool {
-        let Ok(path) = paths::job_lock_path(job_id) else {
-            return false;
-        };
-        let Ok(file) = File::open(path) else {
-            return false;
-        };
-        FileExt::try_lock_shared(&file).is_err_and(|e| is_contended(&e))
+        paths::job_lock_path(job_id).is_ok_and(|path| is_locked(&path))
     }
 
     /// Take the first free one of `count` numbered slots.
@@ -92,6 +97,13 @@ impl FileLock {
             Err(e) => Err(e).with_context(|| format!("failed to acquire lock: {}", path.display())),
         }
     }
+}
+
+/// Is the lock held? Uses a shared lock, so concurrent checks do not see each
+/// other.
+fn is_locked(path: &Path) -> bool {
+    File::open(path)
+        .is_ok_and(|file| FileExt::try_lock_shared(&file).is_err_and(|e| is_contended(&e)))
 }
 
 fn is_contended(e: &std::io::Error) -> bool {

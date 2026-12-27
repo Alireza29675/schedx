@@ -5,7 +5,7 @@
 //! lock, for a real apply) and pass it in, which makes the entire
 //! reconcile table executable as fast unit tests.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 
@@ -234,9 +234,11 @@ pub fn resolve_owned(
         }
     }
 
-    // Marker scan recovers ownership the record missed — unverified.
+    // Marker scan recovers ownership the record missed — unverified. Jobs that
+    // are on record under another name were merely renamed by hand.
+    let recorded: BTreeSet<String> = owned.values().map(|job| job.job_id.clone()).collect();
     for job in live.jobs.values() {
-        if job.managed_by.as_deref() == Some(manifest_name) {
+        if job.managed_by.as_deref() == Some(manifest_name) && !recorded.contains(&job.id) {
             if let Some(job_name) = &job.name {
                 owned.entry(job_name.clone()).or_insert(OwnedJob {
                     job_id: job.id.clone(),

@@ -100,7 +100,10 @@ pub fn handle(context: &Context, request: &ApiRequest, authorized: bool) -> Resu
         fail!(Unauthorized, "Open the dashboard with: schedx dashboard");
     }
     if let ("POST", ["login-code"]) = route {
-        return Ok(json!({ "code": context.auth.new_code() }));
+        return Ok(json!({
+            "code": context.auth.new_code(),
+            "read_only": context.read_only,
+        }));
     }
     if context.read_only && request.method != "GET" {
         fail!(Security, "This dashboard is read-only.");
@@ -315,7 +318,8 @@ fn read_log(request: &ApiRequest, job_id: &str, run_id: &str) -> Result<Value> {
         "content": String::from_utf8_lossy(&bytes),
         "start": start,
         "end": end,
-        "more": end < size_of(&path)?,
+        // Not when all that is left is half a character.
+        "more": end > start && end < size_of(&path)?,
         "running": running,
     }))
 }

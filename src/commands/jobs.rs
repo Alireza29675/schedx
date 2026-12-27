@@ -8,7 +8,7 @@ use crate::backend;
 use crate::cli::{AddArgs, EditArgs, JobOptions};
 use crate::fail;
 use crate::model::job::{Job, JobStatus};
-use crate::ops::job_input::{JobInput, resolve_dir};
+use crate::ops::job_input::{JobInput, parse_env, parse_header, resolve_dir};
 use crate::ops::{health, jobs};
 use crate::output::time::format_datetime_with_relative;
 use crate::output::view::JobView;
@@ -104,11 +104,11 @@ fn input_from(options: JobOptions) -> Result<JobInput> {
         workdir,
         agent: options.agent,
         method: options.method,
-        headers: non_empty(options.header),
+        headers: values_of(&options.header, parse_header)?,
         body: options.body,
         timeout_seconds: options.timeout,
-        tags: non_empty(options.tag),
-        env: non_empty(options.env).map(|vars| vars.into_iter().collect()),
+        tags: values_of(&options.tag, |tag| Ok(tag.to_string()))?,
+        env: values_of(&options.env, parse_env)?.map(|vars| vars.into_iter().collect()),
         retries: options.retries,
         retry_delay_seconds: options.retry_delay,
         on_failure: options.on_failure,
@@ -117,8 +117,18 @@ fn input_from(options: JobOptions) -> Result<JobInput> {
     })
 }
 
-fn non_empty<T>(items: Vec<T>) -> Option<Vec<T>> {
-    (!items.is_empty()).then_some(items)
+/// The values of a repeatable option: `None` if it was not given, and none
+/// at all for a single empty one.
+fn values_of<T>(values: &[String], parse: impl Fn(&str) -> Result<T>) -> Result<Option<Vec<T>>> {
+    match values {
+        [] => Ok(None),
+        [only] if only.is_empty() => Ok(Some(Vec::new())),
+        _ => values
+            .iter()
+            .map(|value| parse(value))
+            .collect::<Result<_>>()
+            .map(Some),
+    }
 }
 
 fn current_dir() -> Result<PathBuf> {
@@ -165,7 +175,11 @@ pub fn list(status: Option<JobStatus>, tag: Option<&str>, all: bool, json: bool)
             None => all || job.status != JobStatus::Archived,
         });
     jobs.retain(|job| tag.is_none_or(|tag| job.tags.iter().any(|t| t == tag)));
-    jobs.sort_by_key(|job| std::cmp::Reverse(job.created_at));
+    // Next run first; those without one at the end, newest first.
+    jobs.sort_by_cached_key(|job| {
+        let next = job.next_run(now);
+        (next.is_none(), next, std::cmp::Reverse(job.created_at))
+    });
 
     let views: Vec<JobView> = jobs.iter().map(|job| JobView::new(job, now)).collect();
     let threshold = load_config_or_default().consecutive_failure_threshold;

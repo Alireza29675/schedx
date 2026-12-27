@@ -25,7 +25,8 @@ pub struct Heartbeat {
 
 impl Heartbeat {
     pub fn is_alive(&self, now: DateTime<Utc>) -> bool {
-        now - self.last_tick_at < Duration::seconds(STALE_AFTER_SECONDS)
+        // From the future means that the clock has been set back since.
+        (now - self.last_tick_at).abs() < Duration::seconds(STALE_AFTER_SECONDS)
     }
 }
 

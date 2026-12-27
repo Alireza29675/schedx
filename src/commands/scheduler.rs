@@ -20,9 +20,9 @@ use crate::store::paths;
 
 pub fn service(command: &ServiceCommands, json: bool) -> Result<()> {
     match command {
-        ServiceCommands::Install => {
+        ServiceCommands::Install { keep_path } => {
             paths::ensure_dirs()?;
-            let messages = health::install_service()?;
+            let messages = health::install_service(*keep_path)?;
             emit(json, &serde_json::json!({ "messages": messages }), || {
                 messages.join("\n")
             })
@@ -119,6 +119,7 @@ pub fn exec(job_id: &str, run_id: &str, scheduled_for: &str, trigger: &str) -> R
         run_id,
         trigger,
         scheduled_for,
+        attended: false,
         echo: false,
     })?;
     Ok(())

@@ -1,4 +1,4 @@
-import { get, url } from '../api.js';
+import { get, newestOnly, url } from '../api.js';
 import { changeDetector, h, replace } from '../dom.js';
 import { formatCount } from '../format.js';
 import { jobName } from '../job-actions.js';
@@ -26,8 +26,8 @@ export function runsPage(query) {
   const list = h('div');
   const changed = { jobs: changeDetector(), runs: changeDetector() };
 
-  const refresh = async () => {
-    const [jobs, answer] = await Promise.all([get('jobs'), get(url(['runs'], filter))]);
+  const load = () => Promise.all([get('jobs'), get(url(['runs'], filter))]);
+  const show = ([jobs, answer]) => {
     const options = jobs.map((job) => [job.id, jobName(job)]);
     options.sort(([, a], [, b]) => a.localeCompare(b));
     if (changed.jobs(options)) {
@@ -35,6 +35,7 @@ export function runsPage(query) {
     }
     if (changed.runs(answer)) replace(list, content(answer));
   };
+  const refresh = newestOnly(load, show);
   const setFilter = (name) => (value) => {
     Object.assign(filter, { limit: PAGE_SIZE, [name]: value });
     refresh();

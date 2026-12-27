@@ -83,7 +83,8 @@ flowchart TD
 
 - A **claim** (`in_flight`) is written before the process starts, so that no tick
   starts a job twice. A claim without a process that holds the job lock is
-  recorded as lost after 30 seconds.
+  recorded as lost after 30 seconds. If only its runner died, the command itself
+  is ended first ([`leftovers.rs`](../src/engine/leftovers.rs)).
 - `_exec` is **detached**: it survives the end of the daemon and a restart of the
   service. Its children are in a process group of their own, so that a time
   limit or `stop` ends all of them.

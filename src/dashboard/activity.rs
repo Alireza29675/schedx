@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use chrono::{DateTime, Days, Duration, Local, NaiveTime, TimeZone, Timelike, Utc};
+use chrono::{DateTime, Days, Duration, Local, NaiveDate, NaiveTime, TimeZone, Timelike, Utc};
 use serde::Serialize;
 
 use crate::model::run_record::{RunRecord, RunStatus, Trigger};
@@ -50,6 +50,13 @@ impl Range {
             .map(|start| start.to_utc())
             .collect()
     }
+
+    fn date_of(self, start: DateTime<Utc>) -> Option<NaiveDate> {
+        match self {
+            Self::Day => None,
+            Self::Week | Self::Month => Some(start.with_timezone(&Local).date_naive()),
+        }
+    }
 }
 
 fn nanoseconds_of(time: DateTime<Utc>) -> Duration {
@@ -59,6 +66,9 @@ fn nanoseconds_of(time: DateTime<Utc>) -> Duration {
 #[derive(Debug, Serialize)]
 pub struct Bucket {
     pub start: DateTime<Utc>,
+    /// For a whole day: which one it is where the scheduler runs. The browser
+    /// may be in another time zone.
+    pub date: Option<NaiveDate>,
     #[serde(flatten)]
     pub counts: RunCounts,
 }
@@ -77,6 +87,7 @@ pub fn activity(records: &[RunRecord], range: Range, now: DateTime<Utc>) -> Vec<
                 .map_or(records.len(), |end| position(*end));
             Bucket {
                 start: *start,
+                date: range.date_of(*start),
                 counts: RunCounts::of(&records[from..to.max(from)]),
             }
         })

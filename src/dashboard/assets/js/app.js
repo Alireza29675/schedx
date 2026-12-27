@@ -63,6 +63,8 @@ function open() {
   replace(content, page.element);
   renderNavigation(path);
   scrollTo(0, 0);
+  // Keyboards and screen readers go on from the new page.
+  content.focus({ preventScroll: true });
   refresh();
 }
 
@@ -127,6 +129,11 @@ async function start() {
     // A new link from `schedx dashboard`, opened in this tab.
     if (/^#(token|code)=/.test(location.hash)) await signIn().catch(() => undefined);
     open();
+  });
+  // As a plain link it would look like a page called 'content'.
+  document.querySelector('.skip-link').addEventListener('click', (event) => {
+    event.preventDefault();
+    content.focus();
   });
   document.addEventListener(DATA_CHANGED, refresh);
   document.addEventListener('visibilitychange', () => document.hidden || refresh());

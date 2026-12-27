@@ -118,6 +118,7 @@ impl JobSpec {
         job.updated_at = now;
         match self.paused {
             Some(true) => job.status = JobStatus::Paused,
+            Some(false) if job.status == JobStatus::Paused => job.resume(now),
             Some(false) => job.status = JobStatus::Active,
             None => {}
         }
@@ -131,6 +132,7 @@ impl JobSpec {
         job.schedule = schedule;
         job.schedule_input.clone_from(&self.schedule_input);
         job.skip_remaining = 0;
+        job.lost_runs = 0;
         job.updated_at = now;
         if matches!(job.status, JobStatus::Completed | JobStatus::Archived) {
             job.status = JobStatus::Active;

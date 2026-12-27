@@ -87,6 +87,9 @@ pub struct Job {
     /// Number of consecutive `failed/timeout/internal_error` runs since last success.
     #[serde(default)]
     pub consecutive_failures: u32,
+    /// Runs in a row that ended without a result (crash, power loss).
+    #[serde(default)]
+    pub lost_runs: u32,
     /// Name of the declarative manifest that owns this job (`schedx up`).
     /// `None` for imperatively-added jobs, which `up`/`down` never touch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -103,6 +106,9 @@ pub struct Job {
 }
 
 pub const DEFAULT_RETRY_DELAY_SECONDS: u64 = 30;
+
+/// A one-shot whose runs keep vanishing is tried this often.
+const MAX_LOST_RUNS: u32 = 3;
 
 fn default_retry_delay() -> u64 {
     DEFAULT_RETRY_DELAY_SECONDS
@@ -137,6 +143,7 @@ impl Job {
             on_failure_shell: false,
             completed_at: None,
             consecutive_failures: 0,
+            lost_runs: 0,
             managed_by: None,
             env: BTreeMap::new(),
             retries: 0,
@@ -150,6 +157,21 @@ impl Job {
 
     pub fn is_one_shot(&self) -> bool {
         self.schedule.is_one_shot()
+    }
+
+    /// Continue a paused job. Runs missed in the meantime are not made up
+    /// for, except that a one-shot still has its only run.
+    pub fn resume(&mut self, now: DateTime<Utc>) {
+        self.status = JobStatus::Active;
+        if !self.is_one_shot() {
+            self.last_scheduled_at = Some(now);
+        }
+    }
+
+    /// Count a run that vanished. Is a one-shot worth another try?
+    pub fn may_retry_lost_run(&mut self) -> bool {
+        self.lost_runs = self.lost_runs.saturating_add(1);
+        self.lost_runs < MAX_LOST_RUNS
     }
 }
 

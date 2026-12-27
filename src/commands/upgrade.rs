@@ -1,8 +1,12 @@
-use anyhow::Result;
+use std::process::Command;
 
-use crate::backend::{self, ServiceSpec};
+use anyhow::{Result, bail};
+
+use crate::backend;
 use crate::output::emit;
+use crate::store::paths;
 use crate::upgrade::{self, CURRENT_VERSION, InstallMethod};
+use crate::util::exe;
 
 pub fn execute(force: bool, json: bool) -> Result<()> {
     let latest = upgrade::fetch_latest_version()?;
@@ -43,19 +47,20 @@ pub fn execute(force: bool, json: bool) -> Result<()> {
     })
 }
 
-/// Write the service files anew, in case the new version changed them. They
-/// keep the PATH from when they were installed.
+/// Have the new version write the service files, in case it changed them.
 fn refresh_service() -> Result<()> {
     let Ok(service) = backend::detect() else {
         return Ok(());
     };
     let status = service.status();
-    let mut spec = ServiceSpec::current()?;
-    if status.installed && status.home.as_ref() == Some(&spec.home) {
-        if let Some(path) = status.path {
-            spec.path = path;
-        }
-        service.install(&spec)?;
+    if !status.installed || status.home != Some(paths::schedx_home()?) {
+        return Ok(());
+    }
+    let output = Command::new(exe::stable()?)
+        .args(["service", "install", "--keep-path"])
+        .output()?;
+    if !output.status.success() {
+        bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
     }
     Ok(())
 }

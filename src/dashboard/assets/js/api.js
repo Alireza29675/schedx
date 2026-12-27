@@ -23,22 +23,36 @@ export async function api(method, path, body) {
 
 async function request(method, path, body) {
   let response;
+  let answer;
   try {
     response = await fetch(`/api/${path}`, {
       method,
       headers: { Authorization: `Bearer ${localStorage.getItem(TOKEN_KEY) ?? ''}` },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
+    answer = await response.json();
   } catch {
     throw new ApiError('offline', 'The dashboard server does not answer. Is it still running?');
   }
-  const answer = await response.json();
   if (!response.ok) throw new ApiError(answer.error.code, answer.error.message);
   return answer;
 }
 
 export const get = (path) => api('GET', path);
 export const post = (path, body = {}) => api('POST', path, body);
+
+/**
+ * Combine loading and showing, so that a slow answer does not replace the
+ * answer to a later question.
+ */
+export function newestOnly(load, show) {
+  let latest = 0;
+  return async () => {
+    const request = ++latest;
+    const answer = await load();
+    if (request === latest) show(answer);
+  };
+}
 
 /** Build a path from parts and query parameters; empty ones are left out. */
 export function url(parts, query = {}) {

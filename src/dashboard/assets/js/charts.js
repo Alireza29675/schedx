@@ -22,7 +22,8 @@ function statusSeries(status) {
 /** A round number at or above `value`, for the top of an axis. */
 function niceCeiling(value) {
   const magnitude = 10 ** Math.floor(Math.log10(value));
-  return [1, 2, 5, 10].map((step) => step * magnitude).find((candidate) => candidate >= value);
+  // With whole halves, since half of it is shown as well.
+  return [1, 2, 4, 6, 10].map((step) => step * magnitude).find((candidate) => candidate >= value);
 }
 
 function legend(series) {
@@ -121,7 +122,7 @@ export function activityChart(buckets, range) {
       : { weekday: 'long', month: 'short', day: 'numeric' },
   );
   const bars = buckets.map((bucket) => {
-    const start = new Date(bucket.start);
+    const start = new Date(bucket.date ? `${bucket.date}T00:00` : bucket.start);
     const values = {
       ...bucket,
       other: bucket.finished - bucket.succeeded - bucket.failed + bucket.skipped,

@@ -20,7 +20,7 @@ pub fn parse_cron(expr: &str) -> Result<Cron> {
         .sloppy_ranges(true)
         .fixed_time_rule(FixedTimeRule::NoWildcard)
         .build()
-        .parse(expr);
+        .parse(&shorten_names(expr));
     match parsed {
         Ok(cron) => Ok(cron),
         Err(e) => fail!(
@@ -29,6 +29,41 @@ pub fn parse_cron(expr: &str) -> Result<Cron> {
              Fields are: minute hour day-of-month month day-of-week. Example: '0 9 * * 1-5'"
         ),
     }
+}
+
+/// `Monday` and `january` as `Mon` and `jan`: cron knows short names only, but
+/// jobs from older versions may have the full ones.
+fn shorten_names(expr: &str) -> String {
+    const NAMES: &[&str] = &[
+        "sunday",
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+        "january",
+        "february",
+        "march",
+        "april",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
+    ];
+    expr.split_inclusive(|c: char| !c.is_ascii_alphabetic())
+        .map(|piece| {
+            let word = piece.trim_end_matches(|c: char| !c.is_ascii_alphabetic());
+            if NAMES.contains(&word.to_ascii_lowercase().as_str()) {
+                format!("{}{}", &word[..3], &piece[word.len()..])
+            } else {
+                piece.to_string()
+            }
+        })
+        .collect()
 }
 
 /// First occurrence strictly after `after`. `anchor` fixes the phase of
@@ -96,14 +131,18 @@ fn cron_latest_due<Tz: TimeZone>(
     now: DateTime<Utc>,
     tz: &Tz,
 ) -> Result<Option<DateTime<Utc>>> {
-    match cron.find_previous_occurrence(&now.with_timezone(tz), true) {
-        Ok(t) => {
-            let t = t.with_timezone(&Utc);
-            Ok((t > anchor).then_some(t))
-        }
-        Err(CronError::TimeSearchLimitExceeded) => Ok(None),
+    let previous = match cron.find_previous_occurrence(&now.with_timezone(tz), true) {
+        Ok(t) => t.with_timezone(&Utc),
+        Err(CronError::TimeSearchLimitExceeded) => return Ok(None),
         Err(e) => fail!(Schedule, "Could not evaluate cron expression: {e}"),
+    };
+    // Looking back misses the hour that repeats when summer time ends;
+    // looking forward does not. Usually the first step is past `now`.
+    let mut latest = previous.max(anchor);
+    while let Some(next) = cron_next(cron, latest, tz)?.filter(|next| *next <= now) {
+        latest = next;
     }
+    Ok((latest > anchor).then_some(latest))
 }
 
 fn interval_step(every_seconds: u64) -> i64 {
@@ -138,7 +177,21 @@ pub fn upcoming(
     out
 }
 
+/// How far the clock may jump back before jobs are counted anew.
+const CLOCK_TOLERANCE: Duration = Duration::minutes(1);
+
 impl Job {
+    /// If the clock was wrongly ahead for a while, the job has been scheduled
+    /// in what is now the future, and would wait until then. Count from now
+    /// instead. Returns whether that was necessary.
+    pub fn recount_if_ahead(&mut self, now: DateTime<Utc>) -> bool {
+        let ahead = !self.is_one_shot() && self.anchor() > now + CLOCK_TOLERANCE;
+        if ahead {
+            self.last_scheduled_at = Some(now);
+        }
+        ahead
+    }
+
     /// The time from which the next occurrence is counted.
     pub fn anchor(&self) -> DateTime<Utc> {
         self.last_scheduled_at.unwrap_or(self.created_at)
@@ -366,6 +419,53 @@ mod tests {
                 None,
                 "must not fire twice in month {month}"
             );
+        }
+    }
+
+    #[test]
+    fn looking_back_agrees_with_looking_forward_on_dst_days() {
+        for expr in [
+            "* * * * *",
+            "*/15 * * * *",
+            "0 * * * *",
+            "30 2 * * *",
+            "0 2,3 * * *",
+        ] {
+            let cron = parse_cron(expr).unwrap();
+            for (month, day) in [(3, 28), (10, 24)] {
+                let start = Berlin
+                    .with_ymd_and_hms(2026, month, day, 22, 0, 0)
+                    .unwrap()
+                    .with_timezone(&Utc);
+                // Tick every five minutes, as the dispatcher would.
+                let (mut anchor, mut forward) = (start, start);
+                for minutes in (5..=600).step_by(5) {
+                    let now = start + Duration::minutes(minutes);
+                    let mut expected = None;
+                    while let Some(t) = cron_next(&cron, forward, &Berlin)
+                        .unwrap()
+                        .filter(|t| *t <= now)
+                    {
+                        forward = t;
+                        expected = Some(t);
+                    }
+                    let due = cron_latest_due(&cron, anchor, now, &Berlin).unwrap();
+                    assert_eq!(due, expected, "{expr} in month {month} at {now}");
+                    anchor = due.unwrap_or(anchor);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn full_names_of_days_and_months_are_understood() {
+        let start = local(2026, 3, 4, 12, 0); // a Wednesday
+        for (long, short) in [
+            ("0 9 * * Monday-friday", "0 9 * * 1-5"),
+            ("0 9 1 January,JULY *", "0 9 1 1,7 *"),
+        ] {
+            let times = |expr| upcoming(&cron(expr), start, start, 8);
+            assert_eq!(times(long), times(short));
         }
     }
 

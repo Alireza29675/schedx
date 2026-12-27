@@ -1,5 +1,5 @@
 import { activityChart } from '../charts.js';
-import { get, url } from '../api.js';
+import { get, newestOnly, url } from '../api.js';
 import { changeDetector, h, replace } from '../dom.js';
 import { formatCount, formatSuccessRate } from '../format.js';
 import { jobLink, runLink } from '../job-actions.js';
@@ -23,21 +23,24 @@ export function overviewPage() {
   const recent = h('div');
   const changed = { overview: changeDetector(), chart: changeDetector(), recent: changeDetector() };
 
-  const refresh = async () => {
-    const [{ now, activity, ...overview }, { runs }] = await Promise.all([
+  const load = () =>
+    Promise.all([
       get(url(['overview'], { range })),
       get(url(['runs'], { limit: RECENT_RUNS })),
+      range,
     ]);
+  const show = ([{ now, activity, ...overview }, { runs }, shownRange]) => {
     if (changed.overview(overview)) {
       replace(notice, schedulerNotice(overview));
       replace(tiles, overviewTiles(overview));
       replace(lists, attentionPanel(overview), upcomingPanel(overview));
     }
-    if (changed.chart(activity)) replace(chart, activityChart(activity, range));
+    if (changed.chart(activity)) replace(chart, activityChart(activity, shownRange));
     if (changed.recent(runs)) {
       replace(recent, runTable('Latest runs', runs, { emptyText: 'Runs will show up here.' }));
     }
   };
+  const refresh = newestOnly(load, show);
 
   const chooseRange = (value) => {
     range = value;

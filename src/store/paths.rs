@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
@@ -56,6 +57,11 @@ pub fn dispatch_lock_path() -> Result<PathBuf> {
 
 pub fn job_lock_path(job_id: &str) -> Result<PathBuf> {
     Ok(locks_dir()?.join(format!("job-{job_id}.lock")))
+}
+
+pub fn dashboard_lock_path(address: SocketAddr) -> Result<PathBuf> {
+    let name = address.to_string().replace([':', '[', ']'], "-");
+    Ok(locks_dir()?.join(format!("dashboard-{name}.lock")))
 }
 
 pub fn history_lock_path() -> Result<PathBuf> {

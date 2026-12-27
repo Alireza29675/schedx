@@ -4,6 +4,7 @@
 mod helpers;
 
 use std::fs;
+use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
@@ -291,4 +292,130 @@ fn files_are_private() {
         |path: std::path::PathBuf| fs::metadata(path).expect("exists").permissions().mode() & 0o777;
     assert_eq!(mode(home.clone()), 0o700);
     assert_eq!(mode(home.join("jobs.json")), 0o600);
+}
+
+#[test]
+fn a_command_that_outlived_its_runner_is_ended_before_the_next_run() {
+    let env = TestEnv::new();
+    let marker = env.dir.path().join("alive");
+    let script = format!(
+        "while :; do date +%s%N > {}; sleep 0.05; done",
+        marker.display()
+    );
+    env.add("job", "every 1h", &script);
+    env.run(&["run", "job", "--detach"]);
+    wait_for(|| marker.exists());
+
+    let runner = env.job("job")["running"]["pid"].to_string();
+    let killed = Command::new("kill").args(["-9", &runner]).status();
+    assert!(killed.unwrap().success());
+
+    env.run(&["edit", "job", "--shell", "--run", "true"]);
+    env.run(&["run", "job"]);
+    let last = fs::read_to_string(&marker).unwrap();
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(fs::read_to_string(&marker).unwrap(), last, "it still runs");
+}
+
+#[test]
+fn a_stopped_shell_script_gets_time_to_clean_up() {
+    let env = TestEnv::new();
+    let script = "(trap 'sleep 0.5; echo cleaned up; exit' TERM; while :; do sleep 0.1; done); :";
+    env.add("job", "every 1h", script);
+    env.run(&["edit", "job", "--timeout", "1s"]);
+    env.cmd().args(["run", "job"]).assert().code(7);
+    let log = env.run(&["logs", "job"]);
+    assert!(log.contains("cleaned up"), "{log}");
+}
+
+#[test]
+fn jobs_run_again_after_the_clock_was_ahead() {
+    let env = TestEnv::new();
+    env.add("job", "every 1m", "true");
+    env.change_saved_job("job", |job| {
+        job["last_scheduled_at"] = "2099-01-01T00:00:00Z".into();
+    });
+    env.run(&["_dispatch"]);
+    let next = env.job("job")["next_run"].to_string();
+    assert!(!next.contains("2099"), "{next}");
+}
+
+#[test]
+fn a_file_of_a_newer_version_is_not_taken_for_damaged() {
+    let env = TestEnv::new();
+    env.add("job", "every 1h", "true");
+    let path = env.home().join("jobs.json");
+    let newer = r#"{"schema_version": 99, "jobs": "in a new format"}"#;
+    fs::write(&path, newer).unwrap();
+    let output = env.cmd().args(["doctor", "--fix"]).output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("schedx upgrade"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), newer);
+}
+
+#[test]
+fn a_renamed_manifest_job_gets_its_name_back() {
+    let env = TestEnv::new();
+    let file = env.dir.path().join("schedx.yaml");
+    fs::write(
+        &file,
+        "name: m\njobs:\n  a:\n    schedule: every 1h\n    run: 'true'\n",
+    )
+    .unwrap();
+    let file = file.to_str().unwrap();
+    env.run(&["up", "-f", file]);
+    env.run(&["edit", "a", "--name", "b"]);
+    env.run(&["up", "-f", file]);
+    let jobs = env.json(&["list", "--json"]);
+    assert_eq!(jobs.as_array().unwrap().len(), 1);
+    assert_eq!(jobs[0]["name"], "a");
+}
+
+#[test]
+fn a_manifest_cannot_have_a_job_twice() {
+    let env = TestEnv::new();
+    let file = env.dir.path().join("schedx.yaml");
+    let job = "  a:\n    schedule: every 1h\n    run: 'true'\n";
+    fs::write(&file, format!("name: m\njobs:\n{job}{job}")).unwrap();
+    let output = env
+        .cmd()
+        .args(["up", "-f", file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&output.stderr).contains("'a' occurs twice"));
+}
+
+#[test]
+fn a_job_can_set_its_own_path_in_shell_mode() {
+    let env = TestEnv::new();
+    let bin = env.dir.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let path = format!("PATH={}:/usr/bin:/bin", bin.display());
+    env.add("job", "every 1h", "echo $PATH");
+    env.run(&["edit", "job", "--env", &path]);
+    let output = env.run(&["run", "job"]);
+    assert!(output.starts_with(bin.to_str().unwrap()), "{output}");
+}
+
+#[test]
+fn an_empty_value_clears_tags_and_variables() {
+    let env = TestEnv::new();
+    env.add("job", "every 1h", "true");
+    env.run(&["edit", "job", "--tag", "x", "--env", "A=1"]);
+    let job = env.json(&["edit", "job", "--tag", "", "--env", "", "--json"]);
+    assert_eq!(job["tags"], serde_json::json!([]));
+    assert_eq!(job["env"], serde_json::json!({}));
+}
+
+#[test]
+fn wrong_arguments_are_reported_as_json_too() {
+    let env = TestEnv::new();
+    let output = env
+        .cmd()
+        .args(["list", "--nonsense", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "usage");
 }

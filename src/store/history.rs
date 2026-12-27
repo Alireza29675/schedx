@@ -3,6 +3,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -140,7 +141,7 @@ fn visit_newest_first(path: &Path, mut visit: impl FnMut(RunRecord) -> bool) -> 
 #[derive(Debug, Default)]
 pub struct Position {
     /// Tells when compaction has replaced the file.
-    file_id: u64,
+    file: Option<FileId>,
     offset: u64,
 }
 
@@ -157,10 +158,13 @@ pub fn read_new(position: &mut Position, records: &mut Vec<RunRecord>) -> Result
         Err(e) => return Err(e).context("failed to open run history"),
     };
     let metadata = file.metadata()?;
-    let file_id = file_id(&metadata);
-    if file_id != position.file_id || metadata.len() < position.offset {
+    let file_id = Some(FileId::of(&metadata));
+    if file_id != position.file || metadata.len() < position.offset {
         records.clear();
-        *position = Position { file_id, offset: 0 };
+        *position = Position {
+            file: file_id,
+            offset: 0,
+        };
     }
 
     file.seek(SeekFrom::Start(position.offset))?;
@@ -177,14 +181,25 @@ pub fn read_new(position: &mut Position, records: &mut Vec<RunRecord>) -> Result
     Ok(())
 }
 
-#[cfg(unix)]
-fn file_id(metadata: &fs::Metadata) -> u64 {
-    std::os::unix::fs::MetadataExt::ino(metadata)
+/// Tells files at the same path apart. The inode alone does not, since a new
+/// file may get the number of a deleted one.
+#[derive(Debug, PartialEq)]
+struct FileId {
+    inode: u64,
+    created: Option<SystemTime>,
 }
 
-#[cfg(not(unix))]
-fn file_id(_metadata: &fs::Metadata) -> u64 {
-    0
+impl FileId {
+    fn of(metadata: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        let inode = std::os::unix::fs::MetadataExt::ino(metadata);
+        #[cfg(not(unix))]
+        let inode = 0;
+        Self {
+            inode,
+            created: metadata.created().ok(),
+        }
+    }
 }
 
 /// Drop records older than `cutoff`. Rewrites the file only when needed.

@@ -13,6 +13,7 @@ use chrono::Utc;
 
 use super::atomic::atomic_write_json;
 use super::paths;
+use super::state::{Content, read_state};
 use crate::model::job::JobState;
 
 const PREFIX: &str = "jobs-";
@@ -32,13 +33,10 @@ pub fn create_snapshot(state: &JobState, keep: usize) -> Result<()> {
     Ok(())
 }
 
-/// The newest snapshot that still parses.
+/// The newest snapshot that this version can read.
 pub fn latest_valid_snapshot() -> Result<Option<(PathBuf, JobState)>> {
     for path in list_snapshots()?.into_iter().rev() {
-        let parsed = fs::read_to_string(&path)
-            .ok()
-            .and_then(|data| serde_json::from_str::<JobState>(&data).ok());
-        if let Some(state) = parsed {
+        if let Ok(Content::Jobs(state)) = read_state(&path) {
             return Ok(Some((path, state)));
         }
     }

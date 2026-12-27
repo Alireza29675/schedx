@@ -15,7 +15,8 @@ use crate::store::heartbeat::{self, Heartbeat};
 use crate::store::{paths, state};
 use crate::util::exe;
 
-/// In flight for this long without running means that the run was lost.
+/// The scheduler deals with lost runs within a minute or so. One that waits
+/// for longer shows that nothing does.
 const LOST_AFTER: Duration = Duration::minutes(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -82,7 +83,12 @@ pub fn diagnose(now: DateTime<Utc>) -> Vec<Finding> {
             jobs
         }
         Err(e) => {
-            findings.push(Finding::error("data", format!("{e:#}"), FIX));
+            let hint = if state::is_damaged().unwrap_or(false) {
+                FIX
+            } else {
+                "The jobs do not run until this is solved"
+            };
+            findings.push(Finding::error("data", format!("{e:#}"), hint));
             JobState::default()
         }
     };
@@ -348,7 +354,7 @@ fn prepare_data_dir() -> Result<Vec<String>> {
 }
 
 fn restore_jobs(now: DateTime<Utc>) -> Result<Vec<String>> {
-    if state::load_state().is_ok() {
+    if !state::is_damaged()? {
         return Ok(Vec::new());
     }
     let restored = state::restore_damaged_state(now)?;
@@ -374,10 +380,14 @@ fn recover_runs(now: DateTime<Utc>) -> Result<Vec<String>> {
     })
 }
 
-/// (Re)install the system service for this data directory.
-pub fn install_service() -> Result<Vec<String>> {
+/// (Re)install the system service for this data directory. Jobs get the PATH
+/// of the caller, or the one that the installed service already has.
+pub fn install_service(keep_path: bool) -> Result<Vec<String>> {
     let service = backend::detect()?;
-    let spec = ServiceSpec::current()?;
+    let mut spec = ServiceSpec::current()?;
+    if keep_path {
+        spec.path = service.status().path.unwrap_or(spec.path);
+    }
     let notes = service.install(&spec)?;
     let mut messages = vec![format!(
         "The {} service is installed and running.",

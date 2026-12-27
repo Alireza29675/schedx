@@ -5,7 +5,6 @@ use clap_complete::Shell;
 
 use crate::model::action::HttpMethod;
 use crate::model::job::JobStatus;
-use crate::ops::job_input::{parse_env, parse_header};
 use crate::schedule::duration::parse_flag as duration;
 
 const OVERVIEW: &str = "\
@@ -443,8 +442,8 @@ pub struct JobOptions {
     pub workdir: Option<String>,
 
     /// Environment variable (repeatable)
-    #[arg(long, value_name = "KEY=VALUE", value_parser = parse_env)]
-    pub env: Vec<(String, String)>,
+    #[arg(long, value_name = "KEY=VALUE")]
+    pub env: Vec<String>,
 
     /// Agent for the prompt (default: config `default_agent`)
     #[arg(long)]
@@ -479,8 +478,8 @@ pub struct JobOptions {
     pub method: Option<HttpMethod>,
 
     /// HTTP header (repeatable)
-    #[arg(long, value_name = "KEY: VALUE", value_parser = parse_header, help_heading = "Webhook options")]
-    pub header: Vec<(String, String)>,
+    #[arg(long, value_name = "KEY: VALUE", help_heading = "Webhook options")]
+    pub header: Vec<String>,
 
     /// Request body
     #[arg(long, help_heading = "Webhook options")]
@@ -509,7 +508,11 @@ pub struct DashboardArgs {
 #[derive(Subcommand)]
 pub enum ServiceCommands {
     /// Install or update the service, with the PATH of this terminal
-    Install,
+    Install {
+        /// Keep the PATH that it was installed with
+        #[arg(long)]
+        keep_path: bool,
+    },
     /// Stop the service and remove it; jobs stay but do not run
     Uninstall,
     /// Show the state of the service

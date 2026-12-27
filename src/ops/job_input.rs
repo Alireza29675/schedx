@@ -10,7 +10,7 @@ use crate::engine::webhook;
 use crate::fail;
 use crate::model::action::{Action, HttpMethod};
 use crate::model::spec::JobSpec;
-use crate::util::redact::PLACEHOLDER;
+use crate::util::redact::{PLACEHOLDER, redact_value};
 use crate::util::shell::find_shell_syntax;
 
 const MAX_COMMAND_LEN: usize = 32 * 1024;
@@ -125,10 +125,7 @@ impl JobInput {
                 set(url, self.url);
                 set(method, self.method);
                 if let Some(mut new) = self.headers {
-                    restore_secrets(&mut new, |key| {
-                        let old = headers.iter().find(|(k, _)| k == key);
-                        old.map(|(_, value)| value.clone())
-                    })?;
+                    restore_secrets(&mut new, headers.clone())?;
                     *headers = new;
                 }
                 set_text(body, self.body);
@@ -142,7 +139,7 @@ impl JobInput {
         set(&mut spec.tags, self.tags);
         if let Some(new) = self.env {
             let mut pairs: Vec<_> = new.into_iter().collect();
-            restore_secrets(&mut pairs, |key| spec.env.get(key).cloned())?;
+            restore_secrets(&mut pairs, spec.env.clone().into_iter().collect())?;
             spec.env = pairs.into_iter().collect();
         }
         set(&mut spec.retries, self.retries);
@@ -196,19 +193,23 @@ fn set_text(target: &mut Option<String>, value: Option<String>) {
     }
 }
 
-/// Forms get secrets as a placeholder and send it back unchanged; put the
-/// real values back in.
+/// Forms get values with their secrets hidden and send them back unchanged;
+/// put the real values back in. A header may occur more than once, so each
+/// current value is used once.
 fn restore_secrets(
     pairs: &mut [(String, String)],
-    current: impl Fn(&str) -> Option<String>,
+    mut current: Vec<(String, String)>,
 ) -> Result<()> {
     for (key, value) in pairs {
-        if value != PLACEHOLDER {
+        if !value.contains(PLACEHOLDER) {
             continue;
         }
-        match current(key) {
-            Some(secret) => *value = secret,
-            None => fail!(Usage, "Enter a value for '{key}'."),
+        let known = current
+            .iter()
+            .position(|(k, v)| k == key && redact_value(k, v) == *value);
+        match known {
+            Some(i) => *value = current.remove(i).1,
+            None => fail!(Usage, "Enter the real value of '{key}'."),
         }
     }
     Ok(())
@@ -341,18 +342,24 @@ pub fn validate_name(name: &str) -> Result<()> {
 }
 
 /// Parse `Key: Value`.
-pub fn parse_header(input: &str) -> Result<(String, String), String> {
-    let (key, value) = input
-        .split_once(':')
-        .ok_or_else(|| format!("invalid header '{input}', expected 'Key: Value'"))?;
+pub fn parse_header(input: &str) -> Result<(String, String)> {
+    let Some((key, value)) = input.split_once(':') else {
+        fail!(
+            Usage,
+            "'{input}' is not a header. Write it like 'Key: Value'."
+        );
+    };
     Ok((key.trim().to_string(), value.trim().to_string()))
 }
 
 /// Parse `KEY=value`.
-pub fn parse_env(input: &str) -> Result<(String, String), String> {
-    let (key, value) = input
-        .split_once('=')
-        .ok_or_else(|| format!("invalid variable '{input}', expected KEY=value"))?;
+pub fn parse_env(input: &str) -> Result<(String, String)> {
+    let Some((key, value)) = input.split_once('=') else {
+        fail!(
+            Usage,
+            "'{input}' is not a variable. Write it like KEY=value."
+        );
+    };
     Ok((key.trim().to_string(), value.to_string()))
 }
 

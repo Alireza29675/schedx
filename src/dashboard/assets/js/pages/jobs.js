@@ -1,4 +1,4 @@
-import { get } from '../api.js';
+import { get, newestOnly } from '../api.js';
 import { runMarks } from '../charts.js';
 import { changeDetector, h, replace } from '../dom.js';
 import { jobLink, jobName, pauseButton, runButton, runLink } from '../job-actions.js';
@@ -46,6 +46,8 @@ export function jobsPage() {
 
   const render = () => {
     const known = [...new Set(jobs.flatMap((job) => job.tags))].sort();
+    // Its last job may have gone, and the choice with it.
+    if (!known.includes(filter.tag)) filter.tag = '';
     replace(
       tags,
       known.length > 0 &&
@@ -80,17 +82,18 @@ export function jobsPage() {
       ),
       list,
     ),
-    async refresh() {
-      const loaded = await get('jobs');
-      if (changed(loaded.map(({ next_run_readable, last_run_at_readable, ...job }) => job))) {
+    refresh: newestOnly(
+      () => get('jobs'),
+      (loaded) => {
+        if (!changed(loaded)) return;
         jobs = loaded;
         render();
-      }
-    },
+      },
+    ),
   };
 }
 
-export function actionSummary({ type, command, text, method, url }) {
+function actionSummary({ type, command, text, method, url }) {
   if (type === 'run') return command;
   return type === 'prompt' ? text : `${method} ${url}`;
 }

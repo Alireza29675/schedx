@@ -30,6 +30,7 @@ pub fn run_in_foreground(job: &Job, echo: bool) -> Result<RunRecord> {
         run_id: &run_id,
         trigger: Trigger::Manual,
         scheduled_for: Utc::now(),
+        attended: true,
         echo,
     })?;
     Ok(record.expect("manual runs always produce a record"))

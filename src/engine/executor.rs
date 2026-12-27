@@ -6,6 +6,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 
+use crate::engine::leftovers;
 use crate::engine::lock::FileLock;
 use crate::engine::logger::{self, RunLog};
 use crate::engine::process::{self, Ending};
@@ -23,10 +24,6 @@ use crate::util::id::new_run_id;
 /// Longest wait between two attempts.
 const MAX_RETRY_DELAY: u64 = 3_600;
 
-/// A one-shot whose runs keep vanishing (crash, power loss) is tried this
-/// often before it is given up.
-pub const MAX_LOST_ONE_SHOT_RUNS: u32 = 3;
-
 const FALLBACK_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub struct RunRequest<'a> {
@@ -34,6 +31,8 @@ pub struct RunRequest<'a> {
     pub run_id: &'a str,
     pub trigger: Trigger,
     pub scheduled_for: DateTime<Utc>,
+    /// Someone at a terminal waits for it; a signal is then their Ctrl-C.
+    pub attended: bool,
     /// Copy the job's output to stdout while it runs.
     pub echo: bool,
 }
@@ -53,6 +52,7 @@ pub fn execute(request: &RunRequest) -> Result<Option<RunRecord>> {
     let Some(job) = take_job(request)? else {
         return Ok(None);
     };
+    leftovers::end(&job.id);
     let config = load_config_or_default();
     let started_at = Utc::now();
     let max_bytes = u64::from(config.max_log_mb) * 1024 * 1024;
@@ -85,6 +85,7 @@ pub fn execute(request: &RunRequest) -> Result<Option<RunRecord>> {
         attempts: outcome.attempts,
     };
     let saved = record_result(&record, outcome.interrupted);
+    leftovers::forget(&job.id);
     running::clear(&job.id);
     let streak = saved?;
     history::append_record(&record)?;
@@ -240,7 +241,7 @@ fn retry_delay(base: u64, attempt: u32) -> u64 {
 
 fn stopped(request: &RunRequest, attempts: u32, log: &mut RunLog) -> Outcome {
     let on_request =
-        request.echo || running::get(request.job_id).is_some_and(|run| run.stop_requested);
+        request.attended || running::get(request.job_id).is_some_and(|run| run.stop_requested);
     let (status, reason) = if on_request {
         (RunStatus::Cancelled, "stopped on request")
     } else {
@@ -290,7 +291,7 @@ fn run_action(
             shell,
             workdir,
         } => {
-            let mut cmd = build_command(command, *shell)?;
+            let mut cmd = build_command(command, *shell, job.env.get("PATH"))?;
             enter_workdir(&mut cmd, workdir.as_deref())?;
             (cmd, None)
         }
@@ -329,19 +330,27 @@ fn run_action(
         .env("SCHEDX_TRIGGER", request.trigger.to_string())
         .env("SCHEDX_SCHEDULED_FOR", request.scheduled_for.to_rfc3339())
         .env("SCHEDX_ATTEMPT", attempt.to_string());
-    process::run(cmd, stdin, timeout, log)
+    process::run(cmd, stdin, timeout, log, |pid| {
+        if let Err(e) = leftovers::remember(&job.id, pid) {
+            eprintln!("could not note the process of job {}: {e:#}", job.id);
+        }
+    })
 }
 
-fn build_command(command: &str, shell: bool) -> Result<Command> {
+fn build_command(command: &str, shell: bool, job_path: Option<&String>) -> Result<Command> {
     if shell {
         // A login shell, so the profile applies — but profiles tend to reset
-        // PATH, so what the scheduler was set up with goes back in front.
+        // PATH, so the job's own or the scheduler's goes back in front.
+        let path = job_path
+            .cloned()
+            .or_else(|| std::env::var("PATH").ok())
+            .unwrap_or_default();
         let mut cmd = Command::new("/bin/sh");
         cmd.args([
             "-lc",
             r#"__schedx_cmd=$2; PATH="$1:$PATH"; export PATH; set --; eval "$__schedx_cmd""#,
             "sh",
-            &std::env::var("PATH").unwrap_or_default(),
+            &path,
             command,
         ]);
         return Ok(cmd);
@@ -427,7 +436,10 @@ fn apply_result(job: &mut Job, record: &RunRecord, interrupted: bool) {
     {
         job.in_flight = None;
     }
-    let retry_later = interrupted && job.consecutive_failures < MAX_LOST_ONE_SHOT_RUNS;
+    let retry_later = interrupted && job.may_retry_lost_run();
+    if !interrupted {
+        job.lost_runs = 0;
+    }
     if job.is_one_shot() {
         // The schedule may have been edited while this run was in progress.
         let same_time = matches!(
@@ -518,9 +530,9 @@ pub fn execute_fallback(job_id: &str, failed_run_id: &str, streak: u32) -> Resul
     let max_bytes = u64::from(config.max_log_mb) * 1024 * 1024;
     let mut log = RunLog::create(job_id, &run_id, max_bytes, false)?;
     let started_at = Utc::now();
-    let ending = build_command(&command, shell).and_then(|mut cmd| {
+    let ending = build_command(&command, shell, None).and_then(|mut cmd| {
         fallback_environment(&mut cmd, &failed, streak)?;
-        process::run(cmd, None, FALLBACK_TIMEOUT, &mut log)
+        process::run(cmd, None, FALLBACK_TIMEOUT, &mut log, |_| ())
     });
     let (status, exit_code, error) = match ending {
         Ok(Ending::Exited(0)) => (RunStatus::Success, Some(0), None),

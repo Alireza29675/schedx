@@ -19,6 +19,7 @@ use anyhow::Result;
 
 use crate::cli::DashboardArgs;
 use crate::engine::process::{catch_stop_signals, sleep_unless_stopped};
+use crate::fail;
 use crate::store::paths;
 use server::{Options, Server};
 
@@ -34,11 +35,22 @@ pub fn run(args: &DashboardArgs) -> Result<()> {
         Ok(server) => server,
         Err(e) => {
             // Perhaps it is just open already, for example in the daemon.
-            let Some(url) = browser::running_dashboard(&args.host, args.port) else {
+            let Some(running) = browser::running_dashboard(&args.host, args.port) else {
                 return Err(e);
             };
+            if args.read_only && !running.read_only {
+                fail!(
+                    Usage,
+                    "A dashboard that allows changes is already running here. \
+                     Stop it, or choose another --port."
+                );
+            }
             eprintln!("The dashboard is already running.");
-            announce(&url.with_token, &url.for_browser, args.no_open);
+            announce(
+                &running.url_with_token,
+                &running.url_for_browser,
+                args.no_open,
+            );
             return Ok(());
         }
     };

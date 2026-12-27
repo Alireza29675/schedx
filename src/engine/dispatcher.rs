@@ -6,7 +6,7 @@ use anyhow::Result;
 use chrono::{DateTime, Duration, Utc};
 
 use crate::engine::lock::FileLock;
-use crate::engine::{executor, logger, process};
+use crate::engine::{executor, leftovers, logger, process};
 use crate::model::config::AppConfig;
 use crate::model::job::{InFlightRun, Job, JobState, JobStatus};
 use crate::model::run_record::{LastRun, RunRecord, RunStatus, Trigger};
@@ -55,6 +55,7 @@ pub fn dispatch(now: DateTime<Utc>, source: &str) -> Result<Option<DateTime<Utc>
         let mut jobs = state::load_state()?;
         recover_lost_claims(&mut jobs, now, &mut decisions);
         for job in jobs.jobs.values_mut() {
+            decisions.changed |= job.recount_if_ahead(now);
             // One broken job must not keep the others from running.
             if let Err(e) = plan_job(job, now, &mut decisions) {
                 complain(now, &format!("skipping job {}: {e:#}", job.id));
@@ -229,7 +230,7 @@ fn give_up_claim(job: &mut Job, claim: &InFlightRun, now: DateTime<Utc>) -> (Run
     job.consecutive_failures = job.consecutive_failures.saturating_add(1);
     if !job.is_one_shot() {
         job.last_scheduled_at = job.last_scheduled_at.max(Some(claim.scheduled_for));
-    } else if job.consecutive_failures >= executor::MAX_LOST_ONE_SHOT_RUNS {
+    } else if !job.may_retry_lost_run() {
         job.last_scheduled_at = Some(claim.scheduled_for);
         job.status = JobStatus::Completed;
         job.completed_at = Some(now);
@@ -239,6 +240,7 @@ fn give_up_claim(job: &mut Job, claim: &InFlightRun, now: DateTime<Utc>) -> (Run
 
 fn report_lost(lost: &[(RunRecord, u32)]) -> Result<()> {
     for (record, streak) in lost {
+        leftovers::end(&record.job_id);
         history::append_record(record)?;
         executor::report_failure(record, *streak);
     }

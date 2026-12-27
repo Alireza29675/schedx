@@ -8,7 +8,8 @@ export function settingsPage() {
   const settings = h('div');
   const agents = h('div');
   const about = h('p', { class: 'muted' });
-  const changed = { settings: changeDetector(), agents: changeDetector(), about: changeDetector() };
+  const fields = new Map();
+  const changed = { agents: changeDetector(), about: changeDetector() };
   return {
     title: 'Settings',
     element: h(
@@ -21,9 +22,11 @@ export function settingsPage() {
     ),
     async refresh() {
       const [currentSettings, currentAgents, meta] = await Promise.all([get('settings'), get('agents'), get('meta')]);
-      if (changed.settings(currentSettings)) {
-        replace(settings, currentSettings.map((setting) => settingField(setting, meta.read_only)));
+      if (fields.size === 0) {
+        for (const setting of currentSettings) fields.set(setting.key, settingField(setting, meta.read_only));
+        replace(settings, [...fields.values()].map((field) => field.element));
       }
+      for (const { key, value } of currentSettings) fields.get(key).show(value);
       if (changed.agents(currentAgents)) replace(agents, agentTable(currentAgents));
       const text = `schedx ${meta.version}, data in ${meta.home}`;
       if (changed.about(text)) replace(about, text);
@@ -34,33 +37,39 @@ export function settingsPage() {
 const save = (key, value) =>
   action(() => api('PATCH', 'settings', { [key]: value }), `Saved ${words(key)}`)();
 
-function settingField(setting, disabled) {
-  const { key, description } = setting;
+/** One setting: `element`, and `show` to update its value in place. */
+function settingField({ key, kind, description }, disabled) {
   const id = `setting-${key}`;
-  return h(
-    'div',
-    { class: 'setting' },
-    h('label', { for: id }, sentence(key), h('small', {}, description)),
-    settingInput(setting, { id, disabled, 'data-focus': id }),
-  );
+  const property = kind.type === 'boolean' ? 'checked' : 'value';
+  let saved;
+  const input = settingInput(kind, {
+    id,
+    disabled,
+    onchange: async () => {
+      // Do not go on showing a value that was refused.
+      if (!(await save(key, input[property]))) input[property] = saved;
+    },
+  });
+  const show = (value) => {
+    saved = value ?? '';
+    // Leave alone what is being typed.
+    if (property === 'checked' || input !== document.activeElement) input[property] = saved;
+  };
+  const label = h('label', { for: id }, sentence(key), h('small', {}, description));
+  return { show, element: h('div', { class: 'setting' }, label, input) };
 }
 
-function settingInput({ key, kind, value }, attributes) {
-  if (kind.type === 'boolean') {
-    const onchange = (event) => save(key, event.target.checked);
-    return h('input', { ...attributes, type: 'checkbox', checked: value, onchange });
+function settingInput(kind, attributes) {
+  switch (kind.type) {
+    case 'boolean':
+      return h('input', { ...attributes, type: 'checkbox' });
+    case 'choice':
+      return h('select', attributes, kind.options.map((option) => h('option', { value: option }, option)));
+    case 'integer':
+      return h('input', { ...attributes, type: 'number', min: kind.min, max: kind.max });
+    default:
+      return h('input', { ...attributes, type: 'text', placeholder: 'not set' });
   }
-
-  const onchange = async (event) => {
-    // Do not go on showing a value that was refused.
-    if (!(await save(key, event.target.value))) event.target.value = value ?? '';
-  };
-  if (kind.type === 'choice') {
-    const options = kind.options.map((option) => h('option', { value: option, selected: option === value }, option));
-    return h('select', { ...attributes, onchange }, options);
-  }
-  const type = kind.type === 'integer' ? { type: 'number', min: kind.min, max: kind.max } : { type: 'text', placeholder: 'not set' };
-  return h('input', { ...attributes, ...type, value: value ?? '', onchange });
 }
 
 function agentTable(agents) {
