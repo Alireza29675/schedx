@@ -1,27 +1,8 @@
 # schedx - Technical Specification (v0.1 Build Contract)
 
-> This document is the implementation contract for `schedx`.
->
-> Historical note: parts of this spec still use the earlier working name `schedx`. Those command examples map directly to the current binary name, `schedx`.
-> The goal is to hand this file to an autonomous coding agent and get a secure, reliable, useful OSS CLI.
-
-## 0) Product Goal
-
-`schedx` is a standalone Rust CLI that schedules commands, agent prompts, and webhooks.
-
-Core product goals:
-
-1. **Easy to get**: one binary, simple install (`cargo install`, release tarball, installer script)
-2. **Useful quickly**: add/list/get/run/logs/history with minimal setup
-3. **Reliable by design**: restarts/crashes do not permanently stop recurring schedules
-4. **Secure by default**: avoid implicit shell risks, enforce safe file permissions, redact sensitive output
-
-Non-goals for v0.1:
-
-- Distributed scheduling
-- Exactly-once delivery guarantees
-- Windows backend
-- Full natural-language time parsing
+> **Historical.** This is the contract from which v0.1 was built, kept for its reasoning.
+> Commands, files, and behavior have changed since. For how schedx works today, see
+> [REFERENCE.md](REFERENCE.md) and [ONBOARDING.md](ONBOARDING.md).
 
 ---
 

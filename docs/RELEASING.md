@@ -11,17 +11,15 @@
 Before tagging:
 
 1. update `Cargo.toml`
-2. update `CHANGELOG.md`
-3. verify `cargo test --locked` — this includes the skill drift guard
-   (`tests/skill_docs.rs`), which fails if `skills/schedx/` documents a command
-   the CLI no longer has, or if the installed `SKILL.md` loses its frontmatter
-4. verify `cargo package --locked`
+2. verify `cargo test --locked` — this includes the documentation guard
+   (`tests/docs.rs`), which fails if a document mentions a command the CLI no
+   longer has, or if the copies of the reference differ
+3. verify `cargo package --locked`
 
 The agent skill (`skills/schedx/`) is embedded in the binary and stamped with
 `CARGO_PKG_VERSION` at build time, so it version-matches automatically — there
 is no separate file to bump. Users refresh after upgrading with
-`schedx setup --force`. If a release renames or removes a CLI command, update
-`skills/schedx/` in the same change or step 3 will fail.
+`schedx setup`.
 
 ## Release Pipeline
 
@@ -48,8 +46,7 @@ The workflow:
 
 `schedx` uses explicit updates.
 
-- Cargo users run `cargo install schedx --locked --force`
-- direct-download users rerun the installer script
+- `schedx upgrade` installs the latest version, whichever way it was installed
 - no silent background auto-update is performed by the CLI
 
 This is the common trust model for reliable OSS CLI tools because upgrades stay visible and reproducible.

@@ -4,7 +4,9 @@ The public project overview now lives in the repository root at [README.md](../R
 
 This folder is for deeper implementation and process documents:
 
-- [SPEC.md](SPEC.md)
+- [REFERENCE.md](REFERENCE.md): every command, option, and setting
+- [EXAMPLES.md](EXAMPLES.md): recipes
+- [ONBOARDING.md](ONBOARDING.md): how the code works
 - [RELEASING.md](RELEASING.md)
-- [ONBOARDING.md](ONBOARDING.md)
-- [presentation/index.html](presentation/index.html)
+- [presentation/index.html](presentation/index.html): a short visual tour
+- [SPEC.md](SPEC.md): the original design of v0.1, for history

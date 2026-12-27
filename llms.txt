@@ -8,11 +8,12 @@
 - [README](https://github.com/Alireza29675/schedx/blob/main/README.md): Project overview, quick start, and installation
 
 ## API / CLI
-- [Commands Reference](https://github.com/Alireza29675/schedx/blob/main/docs/REFERENCE.md#commands-reference): Every command with flags, types, and defaults
+- [Commands Reference](https://github.com/Alireza29675/schedx/blob/main/docs/REFERENCE.md#commands): Every command with its options and defaults
 - [Declarative Manifests](https://github.com/Alireza29675/schedx/blob/main/docs/REFERENCE.md#declarative-manifests-schedxyaml): schedx.yaml format, `up`/`down` reconcile semantics, ${VAR} expansion, drift correction
-- [Schedule Formats](https://github.com/Alireza29675/schedx/blob/main/docs/REFERENCE.md#schedule-formats): Cron, intervals, one-shot, ISO-8601
-- [Configuration](https://github.com/Alireza29675/schedx/blob/main/docs/REFERENCE.md#schedx-config): Config keys and environment variables
-- [Agent Integration](https://github.com/Alireza29675/schedx/blob/main/docs/REFERENCE.md#agent-integration): Setting up AI agents for --prompt jobs
+- [Schedules](https://github.com/Alireza29675/schedx/blob/main/docs/REFERENCE.md#schedules): Intervals, times of day, cron, one-time
+- [Dashboard](https://github.com/Alireza29675/schedx/blob/main/docs/REFERENCE.md#dashboard): Manage and monitor jobs in the browser
+- [Configuration](https://github.com/Alireza29675/schedx/blob/main/docs/REFERENCE.md#settings): Settings and environment variables
+- [AI agents](https://github.com/Alireza29675/schedx/blob/main/docs/REFERENCE.md#ai-agents): Agents for prompt jobs, and the skill that teaches agents to use schedx
 
 ## Agent Skills
 - [SKILL.md](https://github.com/Alireza29675/schedx/blob/main/skills/schedx/SKILL.md): The canonical agent skill, read natively by Claude Code, Codex, Gemini CLI, Cursor, and opencode
@@ -20,5 +21,5 @@
 
 ## Optional
 - [Security](https://github.com/Alireza29675/schedx/blob/main/SECURITY.md): Security policy and vulnerability reporting
-- [Technical Spec](https://github.com/Alireza29675/schedx/blob/main/docs/SPEC.md): Internal architecture specification
+- [Original Spec](https://github.com/Alireza29675/schedx/blob/main/docs/SPEC.md): Historical design document of v0.1
 - [Contributing](https://github.com/Alireza29675/schedx/blob/main/docs/ONBOARDING.md): Contributor guide

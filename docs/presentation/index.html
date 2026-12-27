@@ -215,7 +215,9 @@
       <div class="step" data-x="1300" data-y="-60" data-rotate="2">
         <h2>Repository Map</h2>
         <div class="path-list">
-          <div><strong>src/commands</strong> user-facing command handlers</div>
+          <div><strong>src/commands</strong> thin: read arguments, call ops, print</div>
+          <div><strong>src/ops</strong> what schedx can do, shared by CLI and dashboard</div>
+          <div><strong>src/dashboard</strong> web server, JSON API, user interface</div>
           <div><strong>src/engine</strong> dispatch, execution, locks, logs</div>
           <div><strong>src/store</strong> files, atomic writes, history, backups</div>
           <div><strong>src/schedule</strong> parse and compute due times</div>
@@ -232,8 +234,11 @@
 flowchart LR
     U["User or Agent"] --> CLI["Clap CLI"]
     CLI --> CMD["commands/*"]
-    CMD --> STORE["store/*"]
-    CMD --> BACKEND["backend/*"]
+    WEB["Browser"] --> DASH["dashboard/*"]
+    CMD --> OPS["ops/*"]
+    DASH --> OPS
+    OPS --> STORE["store/*"]
+    OPS --> BACKEND["backend/*"]
     STORE --> DISPATCH["engine/dispatcher.rs"]
     BACKEND --> DISPATCH
     DISPATCH --> EXEC["engine/executor.rs"]
@@ -247,35 +252,36 @@ flowchart LR
 sequenceDiagram
     participant User
     participant Main as main.rs
-    participant Add as commands/add.rs
+    participant Add as commands/jobs.rs
+    participant Ops as ops/jobs.rs
     participant Parser as schedule/parser.rs
     participant Store as store/state.rs
     participant Backend as backend/*
 
     User->>Main: schedx add ...
-    Main->>Add: execute(...)
-    Add->>Parser: parse_schedule(...)
-    Add->>Store: update_state(...)
-    Add->>Backend: ensure_dispatcher()
+    Main->>Add: add(args)
+    Add->>Ops: create(input)
+    Ops->>Parser: parse_schedule(...)
+    Ops->>Store: update_state(...)
+    Add->>Backend: ensure_running()
     Add-->>User: created job + next run
         </div>
         <p class="small">
-          The command handler validates flags, builds an `Action`, parses the schedule, writes
-          state under lock, and then tries to install or heal the tick backend.
+          The command turns its arguments into a `JobInput`. `ops` validates it, parses the
+          schedule, and writes state under a lock. The dashboard does the same with JSON.
         </p>
       </div>
 
       <div class="step" data-x="5160" data-y="30" data-rotate="-4">
         <h2>CLI Routing Is Intentionally Thin</h2>
-        <pre><code>let cli = Cli::parse();
+        <pre><code>let Cli { command, json } = Cli::parse();
 
-let result = match &amp;cli.command {
-    Commands::Add { .. } =&gt; commands::add::execute(...),
-    Commands::List { .. } =&gt; commands::list::execute(...),
-    Commands::Run { id } =&gt; commands::run::execute(id),
-    Commands::Dispatch =&gt; commands::dispatch::execute(),
-    Commands::Exec { .. } =&gt; commands::exec::execute(...),
-};</code></pre>
+match command {
+    Commands::Add(args) =&gt; jobs::add(args, json),
+    Commands::Run { job, detach } =&gt; runs::run(&amp;job, detach, json),
+    Commands::Doctor { fix } =&gt; monitor::doctor(fix, json),
+    Commands::Dashboard(args) =&gt; dashboard::run(&amp;args),
+}</code></pre>
         <p class="small">
           This is a repository habit worth preserving: keep `main.rs` boring and push behavior into
           focused modules.
@@ -394,16 +400,16 @@ flowchart TD
             <ul>
               <li><code>src/cli.rs</code></li>
               <li><code>src/main.rs</code></li>
-              <li><code>src/commands/&lt;name&gt;.rs</code></li>
+              <li><code>src/ops/</code>, then a thin handler in <code>src/commands/</code></li>
             </ul>
           </div>
           <div class="panel">
             <h3>New action type</h3>
             <ul>
               <li><code>src/model/action.rs</code></li>
-              <li><code>src/commands/add.rs</code></li>
+              <li><code>src/ops/job_input.rs</code></li>
               <li><code>src/engine/executor.rs</code></li>
-              <li><code>src/output/format.rs</code></li>
+              <li><code>src/output/view.rs</code></li>
             </ul>
           </div>
           <div class="panel">
@@ -427,7 +433,7 @@ flowchart TD
       <div class="step" data-x="14440" data-y="0" data-scale="1.2">
         <h2>First-Day Contributor Checklist</h2>
         <ul>
-          <li>Read <code>src/main.rs</code>, <code>src/cli.rs</code>, <code>src/commands/add.rs</code></li>
+          <li>Read <code>src/main.rs</code>, <code>src/cli.rs</code>, <code>src/ops/jobs.rs</code></li>
           <li>Follow a job through <code>dispatcher.rs</code> and <code>executor.rs</code></li>
           <li>Inspect files under <code>SCHEDX_HOME</code> after running the CLI locally</li>
           <li>Use the CLI tests as your behavior contract</li>
