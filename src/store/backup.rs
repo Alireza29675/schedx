@@ -1,67 +1,66 @@
-use std::fs;
-use std::path::Path;
+//! Snapshots of the job definitions, newest last.
+//!
+//! A snapshot is taken after every change a person (or manifest) makes —
+//! not after every run, which would rotate useful history out within
+//! minutes. The newest one always equals the current definitions, so
+//! `schedx doctor --fix` can restore a damaged `jobs.json` without loss.
 
-use anyhow::{Context, Result};
+use std::fs;
+use std::path::PathBuf;
+
+use anyhow::Result;
 use chrono::Utc;
 
-use super::config::load_config;
+use super::atomic::atomic_write_json;
 use super::paths;
+use crate::model::job::JobState;
 
-/// Create a timestamped backup of a state file.
-pub fn create_backup(source: &Path) -> Result<()> {
-    let backups_dir = paths::backups_dir()?;
-    fs::create_dir_all(&backups_dir)?;
+const PREFIX: &str = "jobs-";
 
-    let stem = source.file_stem().map_or_else(
-        || "unknown".to_string(),
-        |s| s.to_string_lossy().to_string(),
+pub fn create_snapshot(state: &JobState, keep: usize) -> Result<()> {
+    let name = format!(
+        "{PREFIX}{}.json",
+        Utc::now().format("%Y-%m-%dT%H-%M-%S%.6fZ")
     );
+    atomic_write_json(&paths::backups_dir()?.join(name), state)?;
 
-    let timestamp = Utc::now().format("%Y-%m-%dT%H-%M-%SZ");
-    let backup_name = format!("{stem}-{timestamp}.json");
-    let backup_path = backups_dir.join(&backup_name);
-
-    fs::copy(source, &backup_path).with_context(|| {
-        format!(
-            "failed to create backup: {} -> {}",
-            source.display(),
-            backup_path.display()
-        )
-    })?;
-
-    paths::set_file_permissions(&backup_path)?;
-
-    // Rotate old backups
-    rotate_backups()?;
+    let mut snapshots = list_snapshots()?;
+    let excess = snapshots.len().saturating_sub(keep.max(1));
+    for old in snapshots.drain(..excess) {
+        fs::remove_file(old).ok();
+    }
     Ok(())
 }
 
-/// Keep only the latest `backup_count` backup files.
-fn rotate_backups() -> Result<()> {
-    let config = load_config()?;
-    let max = config.backup_count as usize;
-    let backups_dir = paths::backups_dir()?;
-
-    if !backups_dir.exists() {
-        return Ok(());
+/// The newest snapshot that still parses.
+pub fn latest_valid_snapshot() -> Result<Option<(PathBuf, JobState)>> {
+    for path in list_snapshots()?.into_iter().rev() {
+        let parsed = fs::read_to_string(&path)
+            .ok()
+            .and_then(|data| serde_json::from_str::<JobState>(&data).ok());
+        if let Some(state) = parsed {
+            return Ok(Some((path, state)));
+        }
     }
+    Ok(None)
+}
 
-    let mut entries: Vec<_> = fs::read_dir(&backups_dir)?
+/// Snapshots in chronological order.
+fn list_snapshots() -> Result<Vec<PathBuf>> {
+    let dir = paths::backups_dir()?;
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut files: Vec<PathBuf> = fs::read_dir(&dir)?
         .filter_map(Result::ok)
-        .filter(|e| e.path().extension().is_some_and(|ext| ext == "json"))
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension().is_some_and(|ext| ext == "json")
+                && path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with(PREFIX))
+        })
         .collect();
-
-    if entries.len() <= max {
-        return Ok(());
-    }
-
-    // Sort by name (contains timestamp) in ascending order
-    entries.sort_by_key(std::fs::DirEntry::file_name);
-
-    let to_remove = entries.len() - max;
-    for entry in entries.into_iter().take(to_remove) {
-        fs::remove_file(entry.path()).ok();
-    }
-
-    Ok(())
+    files.sort();
+    Ok(files)
 }

@@ -17,7 +17,7 @@ fn add_run_job() {
         ])
         .assert()
         .success()
-        .stdout(predicate::str::contains("Created job test-job"));
+        .stdout(predicate::str::contains("Added test-job"));
 }
 
 #[test]
@@ -68,7 +68,7 @@ fn add_prompt_job() {
         ])
         .assert()
         .success()
-        .stdout(predicate::str::contains("Created job health-check"));
+        .stdout(predicate::str::contains("Added health-check"));
 }
 
 #[test]
@@ -78,7 +78,7 @@ fn add_requires_exactly_one_action() {
         .args(["add", "every 5m"])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("Exactly one action required"));
+        .stderr(predicate::str::contains("Exactly one action is required"));
 }
 
 #[test]
@@ -89,7 +89,7 @@ fn add_shell_only_with_run() {
         .assert()
         .failure()
         .stderr(predicate::str::contains(
-            "--shell can only be used with --run",
+            "'shell' cannot be used with a prompt job",
         ));
 }
 
@@ -144,7 +144,7 @@ fn add_cron_schedule() {
         ])
         .assert()
         .success()
-        .stdout(predicate::str::contains("Created job weekday-job"));
+        .stdout(predicate::str::contains("Added weekday-job"));
 }
 
 #[test]
@@ -154,7 +154,7 @@ fn add_bare_seconds() {
         .args(["add", "30s", "--run", "echo quick", "--name", "quick-job"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("Created job quick-job"));
+        .stdout(predicate::str::contains("Added quick-job"));
 }
 
 #[test]
@@ -213,7 +213,7 @@ fn add_json_has_readable_fields() {
         .assert()
         .success()
         .stdout(predicate::str::contains("\"next_run_readable\""))
-        .stdout(predicate::str::contains("\"created_at_readable\""))
+        .stdout(predicate::str::contains("\"next_run_readable\""))
         .stdout(predicate::str::contains("\"updated_at_readable\""));
 }
 

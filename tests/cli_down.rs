@@ -79,7 +79,7 @@ jobs:
         .stdout(predicate::str::contains("removed alpha"))
         .stdout(predicate::str::contains("removed beta"))
         .stdout(predicate::str::contains(
-            "Brought down manifest 'teardown': 2 job(s) removed.",
+            "Manifest 'teardown': 2 jobs removed.",
         ));
 
     env.cmd().args(["get", "alpha"]).assert().failure();

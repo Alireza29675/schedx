@@ -25,7 +25,7 @@ fn pause_and_resume() {
         .args(["pause", "lifecycle-job"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("Paused job lifecycle-job"));
+        .stdout(predicate::str::contains("Paused lifecycle-job"));
 
     // Verify paused status
     env.cmd()
@@ -34,19 +34,18 @@ fn pause_and_resume() {
         .success()
         .stdout(predicate::str::contains("\"status\": \"paused\""));
 
-    // Double-pause should error
+    // Again: nothing to do, which is fine
     env.cmd()
         .args(["pause", "lifecycle-job"])
         .assert()
-        .failure()
-        .stderr(predicate::str::contains("already paused"));
+        .success();
 
     // Resume
     env.cmd()
         .args(["resume", "lifecycle-job"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("Resumed job lifecycle-job"));
+        .stdout(predicate::str::contains("Resumed lifecycle-job"));
 
     // Verify active status
     env.cmd()
@@ -55,16 +54,15 @@ fn pause_and_resume() {
         .success()
         .stdout(predicate::str::contains("\"status\": \"active\""));
 
-    // Double-resume should error
+    // Again: nothing to do, which is fine
     env.cmd()
         .args(["resume", "lifecycle-job"])
         .assert()
-        .failure()
-        .stderr(predicate::str::contains("already active"));
+        .success();
 }
 
 #[test]
-fn rm_requires_force() {
+fn rm_requires_confirmation() {
     let env = TestEnv::new();
 
     env.cmd()
@@ -79,22 +77,22 @@ fn rm_requires_force() {
         .assert()
         .success();
 
-    // Without --force, should prompt
+    // Without a terminal to ask on, it must be confirmed up front
     env.cmd()
         .args(["rm", "rm-job"])
         .assert()
-        .success()
-        .stdout(predicate::str::contains("--force"));
+        .code(2)
+        .stderr(predicate::str::contains("--yes"));
 
     // Job still exists
     env.cmd().args(["get", "rm-job"]).assert().success();
 
-    // With --force, should remove
+    // With --yes, it should remove
     env.cmd()
-        .args(["rm", "rm-job", "--force"])
+        .args(["rm", "rm-job", "--yes"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("Removed job rm-job"));
+        .stdout(predicate::str::contains("Removed rm-job"));
 
     // Job no longer exists
     env.cmd().args(["get", "rm-job"]).assert().failure();
@@ -122,8 +120,8 @@ fn skip_recurring_job() {
         .args(["skip", "skip-job"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("Skipping next 1 run"))
-        .stdout(predicate::str::contains("Next execution:"));
+        .stdout(predicate::str::contains("Skipping the next 1 run"))
+        .stdout(predicate::str::contains("Next run:"));
 
     // Verify skip_remaining in JSON
     env.cmd()
@@ -134,10 +132,10 @@ fn skip_recurring_job() {
 
     // Skip 2 more (cumulative: 3)
     env.cmd()
-        .args(["skip", "skip-job", "--times", "2"])
+        .args(["skip", "skip-job", "2"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("Skipping next 3 runs"));
+        .stdout(predicate::str::contains("Skipping the next 3 runs"));
 
     // Verify skip_remaining is now 3
     env.cmd()
@@ -188,7 +186,7 @@ fn skip_shows_in_list() {
         .success();
 
     env.cmd()
-        .args(["skip", "list-skip-job", "--times", "2"])
+        .args(["skip", "list-skip-job", "2"])
         .assert()
         .success();
 
@@ -197,7 +195,7 @@ fn skip_shows_in_list() {
         .args(["list"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("[skipping 2]"));
+        .stdout(predicate::str::contains("skips 2"));
 }
 
 #[test]

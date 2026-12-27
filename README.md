@@ -10,7 +10,8 @@ Scheduler CLI for shell commands, AI agent prompts, and webhooks. Local-first, b
 schedx add "<when>"  --run | --prompt | --webhook  "<what>"
 ```
 
-That one line is the whole mental model. When you have more than a few jobs, there's one file: [`schedx.yaml`](#3-put-it-in-a-file--schedxyaml).
+That one line is the whole mental model. When you have more than a few jobs, there's one file: [`schedx.yaml`](#3-put-it-in-a-file).
+And to see it all at a glance: [`schedx dashboard`](#2-watch-it-work).
 
 ## Install
 
@@ -26,93 +27,92 @@ cargo install schedx --locked
 
 ## Quick Start
 
-Five minutes, three steps: schedule a job, watch it work, then put your schedules in a file.
-
-### 1. Schedule your first job
+### 1. Schedule something
 
 ```bash
-schedx add "every 1h" --run "echo hello"
+schedx add "every day at 9am" --run "./backup.sh"
 ```
 
-That's the whole shape of schedx: a schedule plus an action. The schedule reads
-like you'd say it (`every 5m`, `in 30m`, `0 9 * * 1-5`, an ISO timestamp), and
-the action is one of three kinds:
+A schedule plus an action. The schedule reads the way you would say it
+(`every 15m`, `weekdays at 18:30`, `tomorrow at 9am`, `in 2h`, or cron:
+`0 9 * * 1-5`), and the action is one of three kinds:
 
 ```bash
-# A shell command
-schedx add "in 30m" --run "say 'break time'"
-
-# A webhook
-schedx add "0 9 * * 1-5" \
-  --webhook https://hooks.slack.com/services/T00/B00/xxx \
-  --method POST \
-  --header "Content-Type: application/json" \
-  --body '{"text":"Good morning"}'
+# A command
+schedx add "weekdays at 18:00" --shell --run "make report | mail -s Report me"
 
 # An AI agent prompt
-schedx add "0 16 * * 5" \
-  --prompt "Summarize this week's open pull requests"
+schedx add "every friday at 4pm" --prompt "Summarize this week's open pull requests"
+
+# A webhook
+schedx add "every 15m" --webhook https://hc-ping.com/your-uuid
 ```
+
+Not sure what a schedule means? `schedx preview "every mon and thu at 18:00"`.
 
 ### 2. Watch it work
 
 ```bash
-schedx list             # every job, its status, and when it runs next
-schedx logs <job-id>    # the captured output of each run
-schedx history          # what ran, when, and how it went
+schedx dashboard        # everything in the browser
+schedx status           # the same in five lines
+schedx logs backup -f   # the output of a run, live
+schedx doctor           # is anything wrong, and how to fix it
 ```
 
-Pause, resume, skip, or remove any job the same way: `schedx pause <job-id>`,
-`schedx resume <job-id>`, `schedx skip <job-id>`, `schedx rm <job-id>`.
+![The schedx dashboard](https://raw.githubusercontent.com/Alireza29675/schedx/main/docs/images/dashboard.png)
 
-### 3. Put it in a file — `schedx.yaml`
+The dashboard is part of the same program: no account, no internet connection,
+nothing else to install. It listens on your computer only.
 
-This is where schedx gets good. The moment you have more than a couple of
-jobs, stop adding them one by one — declare them all in a `schedx.yaml` and
-let schedx make reality match the file:
+### 3. Put it in a file
+
+With more than a few jobs, declare them in a `schedx.yaml`:
 
 ```yaml
 name: my-jobs
 jobs:
   backup:
-    schedule: "every 6h"
-    run: "restic backup ~/"
+    schedule: every 6h
+    run: restic backup ~/
+    shell: true
+    retries: 2
   morning-brief:
-    schedule: "0 9 * * 1-5"
-    prompt: "Summarize my unread PRs"
+    schedule: weekdays at 9am
+    prompt: Summarize my unread PRs
   slack-ping:
-    schedule: "every 15m"
-    webhook: "https://hooks.slack.com/services/T/B/X"
+    schedule: every 15m
+    webhook: https://hooks.slack.com/services/T/B/X
     headers:
       Authorization: "Bearer ${SLACK_TOKEN}"
 ```
 
 ```bash
-schedx up --dry-run   # preview what would change
-schedx up             # make the job store match the file
-schedx down           # remove everything the file created
+schedx up --dry-run   # what would change
+schedx up             # make schedx match the file
+schedx down           # remove what the file created
 ```
 
-Edit the file, run `up` again — changed jobs update in place (history kept),
-deleted ones are pruned, drift gets corrected. Running `up` twice changes
-nothing the second time. Jobs you added with `schedx add` are **never
-touched**. Secrets stay out of the committed file with `${VAR}` expansion.
+Edit the file and run `up` again: changed jobs are updated in place, deleted ones
+removed, and jobs from `schedx add` never touched. A new machine is one
+`schedx up` away from your whole setup. See the
+[format](docs/REFERENCE.md#declarative-manifests-schedxyaml) and
+[recipes](docs/EXAMPLES.md#the-schedxyaml-way).
 
-The payoff: your schedules become a file you can read, version, and review.
-Put `schedx.yaml` in a repo and a new machine is one `schedx up` away from
-your whole setup. Full format and reconcile semantics in the
-[reference](docs/REFERENCE.md#declarative-manifests-schedxyaml), real recipes
-in [docs/EXAMPLES.md](docs/EXAMPLES.md#the-schedxyaml-way).
+## You can rely on it
 
-## What It Does
-
-- **Three actions** — shell commands (`--run`), AI agent prompts (`--prompt`), HTTP webhooks (`--webhook`)
-- **Any schedule** — cron (`0 9 * * 1-5`), intervals (`every 6h`), one-shot (`in 30m`), ISO-8601 timestamps
-- **Declarative** — `schedx.yaml` reconciled with `up`/`down`; docker-compose for schedules
-- **Full lifecycle** — pause, resume, skip, remove; per-job run history and captured logs
-- **`--json` on every command** — structured output for scripts, CI, and agents
-- **Local-first** — plain files under `~/.schedx/`; no cloud, no daemon, no database; atomic writes
-- **System-native tick** — systemd (Linux) and launchd (macOS) provide the heartbeat; scheduling decisions stay in schedx
+- **A run that fails says so.** Retries with growing delays, a command to notify
+  you, and a history with the full output of every run
+- **Nothing gets lost.** After sleep, a crash, or a reboot, schedx catches up
+  once. A run that disappeared is recorded, not forgotten
+- **Jobs never pile up.** A job that is still running is not started again, and
+  a time limit stops it with everything it has started
+- **Mistakes surface early.** `add` refuses a schedule it cannot understand, a
+  pipe without a shell, and a duplicate name; `doctor` finds the rest
+- **Plain files.** No database, no cloud. Everything is in `~/.schedx/`, written
+  atomically and backed up
+- **Your system does the ticking.** systemd on Linux and launchd on macOS, set up
+  by itself, or `schedx daemon` in a container
+- **`--json` everywhere**, for scripts and agents
 
 ## Use schedx from your AI agent
 
@@ -157,14 +157,21 @@ one.
 
 ## Examples
 
-The pattern that sold me on it — two agents audit nightly, a third judges, and
-I only hear about it when something's wrong:
+The pattern that sold me on it: two agents audit at night, a third judges, and
+I only hear about it when something is wrong.
 
-```bash
-schedx add "0 2 * * *" \
-  --run "claude -p 'Run a full security scan of this machine: open ports, failed logins, unusual processes' > /tmp/audit-claude.md && \
-         codex -p 'Review network connections and firewall rules on this host' > /tmp/audit-codex.md && \
-         claude -p 'You are a security judge. Review these two audit reports and only alert me if something needs attention: $(cat /tmp/audit-claude.md /tmp/audit-codex.md)'"
+```yaml
+name: security
+jobs:
+  audit:
+    schedule: every day at 2am
+    shell: true
+    timeout: 1h
+    run: |
+      claude -p 'Scan this machine: open ports, failed logins, unusual processes' > audit-a.md &&
+      codex exec 'Review the network connections and firewall rules of this host' > audit-b.md &&
+      cat audit-a.md audit-b.md |
+        claude -p 'You are a security judge. Alert me only if one of these reports needs attention'
 ```
 
 [docs/EXAMPLES.md](docs/EXAMPLES.md) has the full recipe collection — DevOps,
@@ -174,16 +181,19 @@ webhooks, agent workflows, one-shot tasks, monitoring, and manifests.
 
 | | cron | launchd | at | schedx |
 |---|---|---|---|---|
-| **Schedules** | Cron expressions | Calendar intervals (XML plists) | One time, once | Cron, `every 6h`, `in 30m`, ISO-8601 |
+| **Schedules** | Cron expressions | Calendar intervals (XML plists) | One time, once | `weekdays at 9am`, `every 6h`, `in 30m`, cron, timestamps |
 | **Agent prompts** | — | — | — | `--prompt`, first-class |
-| **History & logs** | — | Last exit status | — | Per-job run history + captured logs |
+| **History & logs** | — | Last exit status | — | Every run, with its output |
+| **Retries, alerts, time limits** | — | — | — | ✓ |
+| **Dashboard** | — | — | — | `schedx dashboard` |
 | **Structured output** | — | — | — | `--json` on every command |
 
 ## Security
 
 - Owner-only permissions on all data files and directories
 - HTTPS required for webhooks by default (`http://` must be explicitly allowed)
-- Secrets and sensitive headers are redacted in output
+- Secrets are hidden in all output
+- The dashboard needs a secret token and listens on this computer only
 - No shell interpretation unless you pass `--shell` explicitly
 
 Full policy in [SECURITY.md](SECURITY.md).
@@ -191,11 +201,7 @@ Full policy in [SECURITY.md](SECURITY.md).
 ## Update
 
 ```bash
-# Cargo installs
-cargo install schedx --locked --force
-
-# Direct installs
-curl -fsSL https://raw.githubusercontent.com/Alireza29675/schedx/main/install.sh | sh
+schedx upgrade
 ```
 
 No silent background updates. Upgrades are always explicit.

@@ -23,7 +23,7 @@ schedx down           # remove everything this file created
 
 ```bash
 # Imperative — great for trying something out
-schedx add "0 2 * * *" --run "pg_dump mydb > /backups/mydb-$(date +%F).sql" \
+schedx add "0 2 * * *" --shell --run 'pg_dump mydb > /backups/mydb-$(date +%F).sql' \
   --name "nightly-backup" --tag ops
 ```
 
@@ -56,7 +56,7 @@ jobs:
 
   disk-watch:
     schedule: "every 30m"
-    run: "df -h / | awk 'NR==2 {if($5+0 > 90) print \"DISK CRITICAL: \" $5}'"
+    run: df -P / | awk 'NR == 2 { exit ($5 + 0 > 90) }'
     shell: true
 
   ssl-check:
@@ -137,11 +137,11 @@ Full format, `${VAR}` rules, and the reconcile table:
 
 ```bash
 # Database backup every night at 2am
-schedx add "0 2 * * *" --run "pg_dump mydb > /backups/mydb-$(date +%F).sql" \
+schedx add "0 2 * * *" --shell --run 'pg_dump mydb > /backups/mydb-$(date +%F).sql' \
   --name "nightly-backup" --tag ops
 
-# Health-check ping every 5 minutes
-schedx add "every 5m" --run "curl -fsS https://myapp.com/health || echo UNHEALTHY" \
+# Health check every 5 minutes; fails (and alerts) after three attempts
+schedx add "every 5m" --run "curl -fsS https://myapp.com/health" --retries 2 \
   --name "health-ping"
 
 # Clear temp files older than 7 days, daily at midnight
@@ -150,7 +150,7 @@ schedx add "0 0 * * *" --run "find /tmp -name '*.tmp' -mtime +7 -delete" \
 
 # SSL certificate expiry check every Monday at 9am
 schedx add "0 9 * * 1" \
-  --run "echo | openssl s_client -connect myapp.com:443 2>/dev/null | openssl x509 -noout -enddate" \
+  --shell --run "echo | openssl s_client -connect myapp.com:443 2>/dev/null | openssl x509 -noout -enddate" \
   --name "ssl-check" --tag security
 ```
 
@@ -158,7 +158,7 @@ schedx add "0 9 * * 1" \
 
 ```bash
 # Post a daily standup reminder to Slack at 9:30am on weekdays
-schedx add "30 9 * * 1-5" \
+schedx add "weekdays at 9:30" \
   --webhook https://hooks.slack.com/services/T00/B00/xxx \
   --method POST \
   --header "Content-Type: application/json" \
@@ -184,17 +184,17 @@ schedx add "every 6h" \
 
 ```bash
 # Daily code review summary at 5pm on weekdays
-schedx add "0 17 * * 1-5" \
+schedx add "weekdays at 17:00" \
   --prompt "Summarize today's open pull requests and flag any that have been waiting more than 48 hours" \
   --name "pr-review" --tag ai
 
 # Weekly project health report every Friday at 4pm
-schedx add "0 16 * * 5" \
+schedx add "every friday at 4pm" \
   --prompt "Generate a weekly project health report covering build status, test coverage trends, and open issues" \
   --name "weekly-report" --tag ai
 
 # Morning briefing at 8am on weekdays
-schedx add "0 8 * * 1-5" \
+schedx add "weekdays at 8am" \
   --prompt "What are the top 3 priorities I should focus on today based on my open tasks and calendar?" \
   --name "morning-brief" --tag ai
 ```
@@ -208,9 +208,9 @@ schedx add "in 30m" \
   --name "break-reminder"
 
 # Run a migration at a specific time
-schedx add "2026-04-01T03:00:00Z" \
+schedx add "2030-04-01T03:00:00Z" \
   --run "cargo run --release -- migrate" \
-  --name "db-migration" --timeout 600
+  --name "db-migration" --timeout 10m
 
 # Deploy to staging in 2 hours
 schedx add "in 2h" --run "./deploy.sh staging" \
@@ -220,14 +220,14 @@ schedx add "in 2h" --run "./deploy.sh staging" \
 ## Monitoring & Data Pipelines
 
 ```bash
-# Check disk usage every 30 minutes, alert if above 90%
+# Check disk usage every 30 minutes; the job fails above 90%
 schedx add "every 30m" \
-  --run "df -h / | awk 'NR==2 {if(\$5+0 > 90) print \"DISK CRITICAL: \" \$5}'" \
+  --shell --run 'df -P / | awk "NR == 2 { exit (\$5 + 0 > 90) }"' \
   --name "disk-watch" --tag monitoring
 
 # Fetch exchange rates daily at 6am
 schedx add "0 6 * * *" \
-  --webhook https://api.exchangerate.host/latest?base=USD \
+  --webhook "https://api.exchangerate.host/latest?base=USD" --method GET \
   --name "fx-rates" --tag data
 
 # Rotate application logs weekly on Sunday at 3am
@@ -245,16 +245,47 @@ schedx add "every 1h" --run "echo heartbeat" --name "demo"
 schedx list
 
 # Pause and resume
-schedx pause <job-id>
-schedx resume <job-id>
+schedx pause demo
+schedx resume demo
 
 # Skip the next 3 runs
-schedx skip <job-id> --times 3
+schedx skip demo 3
 
 # View run history and logs
-schedx history <job-id>
-schedx logs <job-id>
+schedx history demo
+schedx logs demo
+
+# Run it now, and stop it
+schedx run demo
+schedx stop demo
 
 # Remove the job
-schedx rm <job-id>
+schedx rm demo
+```
+
+## Know When Something Fails
+
+One command for all jobs, with the details in environment variables:
+
+```bash
+schedx config on_failure_shell true
+
+# A desktop notification
+schedx config on_failure 'notify-send "$SCHEDX_FAILED_JOB_NAME failed" "$SCHEDX_FAILED_ERROR"'
+
+# Or a phone notification with the end of the output
+schedx config on_failure 'tail -n 20 "$SCHEDX_FAILED_LOG_PATH" | curl -fsS -H "Title: $SCHEDX_FAILED_JOB_NAME failed" --data-binary @- https://ntfy.sh/your-topic'
+
+# Only when it fails for the third time in a row
+schedx config on_failure '[ "$SCHEDX_FAILED_STREAK" = 3 ] && notify-send "$SCHEDX_FAILED_JOB_NAME keeps failing"'
+```
+
+And the other way around, to hear when the whole machine is down: a webhook that
+pings a service such as healthchecks.io.
+
+## In a Container
+
+```dockerfile
+ENV SCHEDX_HOME=/data
+CMD schedx up -f /app/schedx.yaml && exec schedx daemon
 ```

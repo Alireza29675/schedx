@@ -31,7 +31,7 @@ Both paths write the **same** skill — there is nothing to copy by hand.
 | Cursor | `.cursor/skills/schedx/` in the current project (Cursor reads skills per project, so run it inside each repo) |
 
 `schedx setup` stamps each installed file with the schedx version, so the skill
-can never drift from the binary. Run `schedx setup --force` after upgrading to
+can never drift from the binary. Run `schedx setup` after upgrading to
 refresh.
 
 > Gemini CLI support is verified against Google's published Gemini CLI skills
@@ -48,5 +48,5 @@ snippet from [AGENTS-snippet.md](AGENTS-snippet.md) into your project's
 | File | Purpose |
 |------|---------|
 | `schedx/SKILL.md` | The canonical skill — frontmatter + quick command grammar |
-| `schedx/reference.md` | Full command/flag reference, loaded on demand by the skill |
+| `schedx/reference.md` | A copy of [`docs/REFERENCE.md`](../docs/REFERENCE.md), loaded on demand by the skill |
 | `AGENTS-snippet.md` | Copy-paste snippet for a project's `AGENTS.md` |

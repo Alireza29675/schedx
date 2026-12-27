@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -40,7 +42,7 @@ impl std::str::FromStr for JobStatus {
     }
 }
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+pub const CURRENT_SCHEMA_VERSION: u32 = 3;
 
 /// A scheduled run that has been claimed by the dispatcher but not fully reconciled yet.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,9 +91,59 @@ pub struct Job {
     /// `None` for imperatively-added jobs, which `up`/`down` never touch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed_by: Option<String>,
+    /// Extra environment variables for run and prompt actions.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// Extra attempts after a failed one, within the same run.
+    #[serde(default)]
+    pub retries: u32,
+    /// Wait before the first retry; doubles with each further one.
+    #[serde(default = "default_retry_delay")]
+    pub retry_delay_seconds: u64,
+}
+
+pub const DEFAULT_RETRY_DELAY_SECONDS: u64 = 30;
+
+fn default_retry_delay() -> u64 {
+    DEFAULT_RETRY_DELAY_SECONDS
 }
 
 impl Job {
+    /// A fresh active job with default settings.
+    pub fn new(
+        id: String,
+        schedule_input: String,
+        schedule: JobSchedule,
+        action: Action,
+        now: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            id,
+            name: None,
+            status: JobStatus::Active,
+            schedule_input,
+            schedule,
+            action,
+            timeout_seconds: 0,
+            tags: Vec::new(),
+            created_at: now,
+            updated_at: now,
+            last_scheduled_at: None,
+            last_run: None,
+            run_count: 0,
+            skip_remaining: 0,
+            in_flight: None,
+            on_failure: None,
+            on_failure_shell: false,
+            completed_at: None,
+            consecutive_failures: 0,
+            managed_by: None,
+            env: BTreeMap::new(),
+            retries: 0,
+            retry_delay_seconds: DEFAULT_RETRY_DELAY_SECONDS,
+        }
+    }
+
     pub fn display_name(&self) -> &str {
         self.name.as_deref().unwrap_or(&self.id)
     }
@@ -105,14 +157,14 @@ impl Job {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobState {
     pub schema_version: u32,
-    pub jobs: std::collections::BTreeMap<String, Job>,
+    pub jobs: BTreeMap<String, Job>,
 }
 
 impl Default for JobState {
     fn default() -> Self {
         Self {
             schema_version: CURRENT_SCHEMA_VERSION,
-            jobs: std::collections::BTreeMap::new(),
+            jobs: BTreeMap::new(),
         }
     }
 }

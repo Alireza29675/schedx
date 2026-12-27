@@ -11,12 +11,13 @@ This project uses [schedx](https://github.com/Alireza29675/schedx) for schedulin
 **Quick reference:**
 - `schedx add "<schedule>" --run|--prompt|--webhook` — create a scheduled job
 - `schedx list [--json]` — list active jobs
-- `schedx run <id|name>` — trigger a job now
-- `schedx logs <id|name>` — view job output
-- `schedx history [--json]` — view run history
+- `schedx run <job>` — run a job now
+- `schedx logs <job>` — show its output
+- `schedx history [--json]` — list past runs
+- `schedx doctor` — find out why jobs do not run
 
-**Schedule formats:** cron (`0 9 * * 1-5`), intervals (`every 5m`), one-shot (`in 30m`), ISO-8601 timestamps.
+**Schedule formats:** `every 5m`, `weekdays at 9am`, `0 9 * * 1-5` (cron), `in 30m`, `tomorrow at 9am`, timestamps.
 
-**Action types:** `--run` (shell command), `--prompt` (AI agent), `--webhook` (HTTP request).
+**Action types:** `--run` (command; add `--shell` for pipes and the like), `--prompt` (AI agent), `--webhook` (HTTP request).
 
 For full CLI reference: https://github.com/Alireza29675/schedx/blob/main/docs/REFERENCE.md

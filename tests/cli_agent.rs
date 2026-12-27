@@ -51,7 +51,7 @@ fn agent_list_empty() {
         .args(["agent", "list"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("No agents configured"));
+        .stdout(predicate::str::contains("No agents yet"));
 }
 
 #[test]
@@ -67,13 +67,15 @@ fn agent_set_default() {
         .args(["agent", "default", "my-agent"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("Default agent set to 'my-agent'"));
+        .stdout(predicate::str::contains(
+            "The default agent is now 'my-agent'",
+        ));
 
     env.cmd()
         .args(["agent", "list"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("(default)"));
+        .stdout(predicate::str::contains("default"));
 }
 
 #[test]
@@ -84,7 +86,7 @@ fn agent_default_nonexistent() {
         .args(["agent", "default", "nonexistent"])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("not found"));
+        .stderr(predicate::str::contains("not configured"));
 }
 
 #[test]
@@ -106,7 +108,7 @@ fn agent_rm() {
         .args(["agent", "list"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("No agents configured"));
+        .stdout(predicate::str::contains("No agents yet"));
 }
 
 #[test]
@@ -180,7 +182,7 @@ fn agent_detect_single_agent() {
         .assert()
         .success()
         .stdout(predicate::str::contains("claude"))
-        .stdout(predicate::str::contains("(default)"));
+        .stdout(predicate::str::contains("default"));
 }
 
 #[test]
@@ -234,7 +236,7 @@ fn agent_detect_force() {
         .assert()
         .success()
         .stdout(predicate::str::contains("\"-p\""))
-        .stdout(predicate::str::contains("\"--enable-auto-mode\""));
+        .stdout(predicate::str::contains("\"--permission-mode\""));
 }
 
 #[test]

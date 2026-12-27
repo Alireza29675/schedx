@@ -14,61 +14,60 @@ Every command supports `--json` for structured output.
 
 ## Three Action Types
 
-**Run** — execute a shell command:
 ```bash
-schedx add "every 1h" --run "echo hello"
-schedx add "0 2 * * *" --run "pg_dump mydb > backup.sql" --shell
+# run: a command. Pipes, &&, >, $VAR, ~ and * need --shell
+schedx add "every 1h" --name sync --run "./sync.sh"
+schedx add "0 2 * * *" --name backup --shell --run 'pg_dump mydb > "backup-$(date +%F).sql"'
+
+# prompt: give a prompt to an AI agent
+schedx add "weekdays at 9am" --name prs --prompt "Summarize today's open PRs"
+
+# webhook: an HTTP request
+schedx add "every 5m" --name ping --webhook https://example.com/hook --body '{"text":"ping"}'
 ```
 
-**Prompt** — send a prompt to a registered AI agent:
-```bash
-schedx add "0 9 * * 1-5" --prompt "Summarize today's open PRs"
-```
-
-**Webhook** — make an HTTP request:
-```bash
-schedx add "every 5m" --webhook https://hooks.slack.com/T/B/X \
-  --method POST --header "Content-Type: application/json" \
-  --body '{"text":"ping"}'
-```
+Jobs run in the current directory unless `--workdir` says otherwise. Give every
+job a `--name`: it must be unique, and all commands accept it.
 
 ## Schedule Formats
 
-| Format | Example | Meaning |
-|--------|---------|---------|
-| Cron | `0 9 * * 1-5` | 9am weekdays |
-| Interval | `every 30m` | Every 30 minutes |
-| Interval | `every 10s` | Every 10 seconds |
-| One-shot | `in 30m` | 30 minutes from now |
-| Bare duration | `5m` | Same as `in 5m` |
-| ISO-8601 | `2026-04-01T03:00:00Z` | Exact timestamp |
+| Example | Meaning |
+|---------|---------|
+| `every 30m`, `every 90m`, `every 10s` | Interval (`s`, `m`, `h`, `d`, `w`) |
+| `every day at 9am`, `weekdays at 18:30`, `every mon and thu at 10am` | At a time of day |
+| `0 9 * * 1-5` | Cron |
+| `in 30m`, `tomorrow at 9am`, `2030-04-01T03:00:00Z` | Once |
 
-Units: `s` (seconds), `m` (minutes), `h` (hours), `d` (days).
+Check one first with `schedx preview "<schedule>" --json`.
 
 ## Core Commands
 
 ```bash
-schedx add "<schedule>" --run|--prompt|--webhook  # Create a job
-schedx list [--all] [--status X] [--tag X] [--json] # List jobs
-schedx get <id|name> [--json]                     # Job details
-schedx run <id|name>                              # Trigger now
-schedx edit <id|name> [--name|--schedule|...]     # Modify
-schedx pause <id|name>                            # Pause
-schedx resume <id|name>                           # Resume
-schedx skip <id|name> [--times N]                 # Skip next N runs
-schedx rm <id|name> [--force]                     # Remove
-schedx logs <id|name> [--run <run-id>]            # View output
-schedx history [id|name] [--limit N] [--json]     # Run history
-schedx agent add <name> --bin <path> [--arg X]... # Register agent
-schedx agent rm <name>                            # Remove agent
-schedx agent list [--json]                        # List agents
-schedx agent default <name>                       # Set default agent
-schedx config [key] [value]                       # Read/set config
-schedx repair [--json]                            # Fix inconsistencies
-schedx upgrade [--force]                          # Update schedx
+schedx add "<schedule>" --run|--prompt|--webhook ... # Create a job
+schedx list [--all] [--status X] [--tag X]        # List jobs
+schedx show <job>                                 # Details of one job
+schedx run <job> [--detach]                       # Run now; exit code 7 if it fails
+schedx stop <job>                                 # Stop a running job
+schedx edit <job> [--schedule|--run|--timeout...] # Change what is given, keep the rest
+schedx pause <job>
+schedx resume <job>
+schedx skip <job> [N] [--clear]                   # Skip the next N runs
+schedx rm <job> --yes                             # Remove, without asking
+schedx logs <job> [--run <run-id>] [--lines N]    # Output of a run
+schedx history [job] [--failed] [--limit N]       # Past runs
+schedx status                                     # Running, next, and failing jobs
+schedx doctor [--fix]                             # Find and repair problems
+schedx dashboard                                  # Web dashboard, for the user
+schedx agent detect                               # Register agents for prompt jobs
+schedx config [key] [value]                       # Settings
 schedx up [--dry-run] [--force]                   # Apply a schedx.yaml manifest
 schedx down                                       # Remove what a manifest created
 ```
+
+All of them take `--json`. More options for `add` and `edit`: `--timeout 10m`,
+`--retries 3`, `--retry-delay 1m`, `--env KEY=value`, `--on-failure "<command>"`.
+
+After adding a job, try it once with `schedx run <job>` and check the output.
 
 ## Declarative Manifests (`schedx.yaml`)
 
@@ -81,6 +80,7 @@ jobs:
   backup:
     schedule: "every 6h"
     run: "restic backup ~/"
+    shell: true
   morning-brief:
     schedule: "0 9 * * 1-5"
     prompt: "Summarize my unread PRs"
@@ -107,27 +107,26 @@ that drift). Add a job the same way: put it in the file, then `up`. `schedx add`
 *unmanaged* one-off the manifest won't track, and there's no command to import it back —
 so working declaratively means keeping every new or changed job *in the file*. The loop:
 edit → `schedx up --dry-run` (preview) → `schedx up` (apply); `schedx down` tears the
-managed jobs down. See REFERENCE for `--file`, `down --manifest`, and new-machine setup.
+managed jobs down.
 
 ## Key Behaviors
 
-- **No shell by default.** Commands are argv-split. Use `--shell` for shell interpretation.
-- **HTTPS required for webhooks.** HTTP needs `schedx config allow_insecure_http true`.
-- **Overlap forbidden by default.** Concurrent runs of the same job are prevented.
-- **One-shot jobs auto-complete.** They transition to `completed` after execution.
-- **Auto-archive.** Completed one-shot jobs are archived after 48h (configurable).
-- **Secrets are redacted.** Authorization headers and tokens are masked in output.
-- **Default timeout: 300s.** Override per-job with `--timeout` or globally via config.
+- **No shell by default.** `add` refuses shell syntax without `--shell`.
+- **HTTPS required for webhooks**, unless `schedx config allow_insecure_http true`.
+- **No overlaps.** A job that is still running is not started again.
+- **Time limit: 5 minutes** by default. Raise it with `--timeout` for long jobs.
+- **Missed runs** (sleep, downtime) are made up for once.
+- **One-time jobs** become `completed`; `schedx edit <job> --schedule "..."` revives one.
+- **Secrets are redacted** in output. Prefer `--env` to writing them into a command.
 - **Data directory:** `~/.schedx/` (override with `SCHEDX_HOME`).
+
+If jobs do not run, start with `schedx doctor`.
 
 ## Exit Codes
 
-0=success, 1=internal error, 2=usage error, 3=not found, 4=parse error, 5=security, 6=backend unavailable.
+0 success, 1 internal error, 2 usage, 3 not found, 4 invalid schedule, 5 refused
+for safety, 6 no system scheduler, 7 the job failed, 8 already running.
 
 ## Full Reference
 
-For all flags, configuration keys, and detailed examples, check the latest reference:
-https://github.com/Alireza29675/schedx/blob/main/docs/REFERENCE.md
-
-Real-world recipes (DevOps, AI workflows, webhooks, monitoring):
-https://github.com/Alireza29675/schedx/blob/main/docs/EXAMPLES.md
+[reference.md](reference.md) has every option, setting, and file.

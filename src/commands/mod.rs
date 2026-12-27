@@ -1,25 +1,11 @@
-pub(crate) mod action_input;
-pub mod add;
+//! Command handlers: read arguments, call `ops`, print the result.
+
 pub mod agent;
 pub mod config;
-pub mod daemon;
-pub mod dispatch;
-pub mod doctor;
-pub mod down;
-pub mod edit;
-pub mod exec;
-pub mod get;
-pub mod history;
-pub mod list;
-pub mod logs;
-pub mod pause;
-pub mod repair;
-pub mod resume;
-pub mod rm;
-pub mod run;
+pub mod jobs;
+pub mod manifests;
+pub mod monitor;
+pub mod runs;
+pub mod scheduler;
 pub mod setup;
-pub mod setup_backend;
-pub mod skip;
-pub mod unarchive;
-pub mod up;
 pub mod upgrade;

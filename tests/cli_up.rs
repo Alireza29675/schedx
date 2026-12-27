@@ -16,20 +16,6 @@ fn write_yaml(dir: &Path, content: &str) -> PathBuf {
 }
 
 /// `get <name> --json` parsed, asserting the job exists.
-fn job_json(env: &TestEnv, name: &str) -> serde_json::Value {
-    let output = env
-        .cmd()
-        .args(["get", name, "--json"])
-        .output()
-        .expect("failed to run get");
-    assert!(
-        output.status.success(),
-        "get {name} failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    serde_json::from_slice(&output.stdout).expect("get --json produced invalid JSON")
-}
-
 /// Total job count, archived included.
 fn job_count(env: &TestEnv) -> usize {
     let output = env
@@ -93,7 +79,7 @@ jobs:
         .stdout(predicate::str::contains("+ create hooker [webhook]"))
         .stdout(predicate::str::contains("Applied manifest 'trio'"));
 
-    let runner = job_json(&env, "runner");
+    let runner = env.job("runner");
     assert_eq!(runner["action"]["type"], "run");
     assert_eq!(runner["action"]["command"], "echo one");
     assert_eq!(runner["action"]["shell"], true);
@@ -103,14 +89,14 @@ jobs:
     assert_eq!(runner["tags"], serde_json::json!(["managed"]));
     assert_eq!(runner["status"], "active");
 
-    let prompter = job_json(&env, "prompter");
+    let prompter = env.job("prompter");
     assert_eq!(prompter["action"]["type"], "prompt");
     assert_eq!(prompter["action"]["text"], "summarize the inbox");
     assert_eq!(prompter["action"]["agent"], "claude");
     assert_eq!(prompter["status"], "paused", "paused: true lands as paused");
     assert_eq!(prompter["timeout_seconds"], 120);
 
-    let hooker = job_json(&env, "hooker");
+    let hooker = env.job("hooker");
     assert_eq!(hooker["action"]["type"], "webhook");
     assert_eq!(hooker["action"]["url"], "https://example.com/hook");
     assert_eq!(hooker["action"]["method"], "GET");
@@ -166,7 +152,7 @@ jobs:
 ",
     );
     env.cmd().args(["up", "-f"]).arg(&path).assert().success();
-    let id_before = job_json(&env, "worker")["id"].as_str().unwrap().to_string();
+    let id_before = env.job("worker")["id"].as_str().unwrap().to_string();
 
     write_yaml(
         dir.path(),
@@ -185,7 +171,7 @@ jobs:
         .success()
         .stdout(predicate::str::contains("~ update worker"));
 
-    let worker = job_json(&env, "worker");
+    let worker = env.job("worker");
     assert_eq!(worker["id"], id_before.as_str(), "update must keep the id");
     assert_eq!(worker["action"]["command"], "echo after");
 }
@@ -208,7 +194,7 @@ fn removed_yaml_job_is_pruned_and_unmanaged_job_survives() {
         ])
         .assert()
         .success();
-    let bystander_before = job_json(&env, "bystander");
+    let bystander_before = env.job("bystander");
 
     let path = write_yaml(
         dir.path(),
@@ -245,7 +231,7 @@ jobs:
     env.cmd().args(["get", "goner"]).assert().failure();
     env.cmd().args(["get", "keep"]).assert().success();
 
-    let bystander_after = job_json(&env, "bystander");
+    let bystander_after = env.job("bystander");
     for key in [
         "id",
         "status",
@@ -292,7 +278,7 @@ jobs:
         .stdout(predicate::str::contains("correct drift on watcher"));
 
     assert_eq!(
-        job_json(&env, "watcher")["action"]["command"],
+        env.job("watcher")["action"]["command"],
         "echo stable",
         "drift correction must restore the declared command"
     );
@@ -327,7 +313,7 @@ jobs:
         .success()
         .stdout(predicate::str::contains("recreate reborn"));
 
-    let reborn = job_json(&env, "reborn");
+    let reborn = env.job("reborn");
     assert_eq!(reborn["action"]["command"], "echo reborn");
     assert_eq!(reborn["status"], "active");
 }
@@ -368,7 +354,7 @@ jobs:
         "a refused up must not touch the store"
     );
     assert_eq!(
-        job_json(&env, "taken")["action"]["command"],
+        env.job("taken")["action"]["command"],
         "echo mine",
         "the unmanaged job must never be adopted"
     );
@@ -410,7 +396,7 @@ jobs:
         .stderr(predicate::str::contains("is managed by manifest 'mani-a'"));
 
     assert_eq!(
-        job_json(&env, "shared-x")["action"]["command"],
+        env.job("shared-x")["action"]["command"],
         "echo a",
         "manifest A's job must be left alone"
     );
@@ -487,11 +473,9 @@ jobs:
         .arg(&path)
         .assert()
         .code(2)
+        .stderr(predicate::str::contains("Exactly one action is required"))
         .stderr(predicate::str::contains(
-            "exactly one action required: run, prompt, or webhook",
-        ))
-        .stderr(predicate::str::contains(
-            "agent can only be used with prompt",
+            "'agent' cannot be used with a run job",
         ));
 
     assert_eq!(job_count(&env), 0);
@@ -552,8 +536,11 @@ jobs:
         .assert()
         .success();
 
-    let headers = job_json(&env, "notify")["action"]["headers"].clone();
-    assert_eq!(headers, serde_json::json!(["x-env-marker: Bearer s3cr3t"]));
+    let headers = env.job("notify")["action"]["headers"].clone();
+    assert_eq!(
+        headers,
+        serde_json::json!([["x-env-marker", "Bearer s3cr3t"]])
+    );
 }
 
 #[test]
@@ -620,10 +607,10 @@ jobs:
         .success()
         .stdout(predicate::str::contains("~ update notify"));
 
-    let headers = job_json(&env, "notify")["action"]["headers"].clone();
+    let headers = env.job("notify")["action"]["headers"].clone();
     assert_eq!(
         headers,
-        serde_json::json!(["x-env-marker: Bearer new-value"])
+        serde_json::json!([["x-env-marker", "Bearer new-value"]])
     );
 }
 
@@ -792,7 +779,7 @@ jobs:
 ",
     );
     env.cmd().args(["up", "-f"]).arg(&path).assert().success();
-    assert_eq!(job_json(&env, "toggler")["status"], "paused");
+    assert_eq!(env.job("toggler")["status"], "paused");
 
     // paused: false -> active.
     write_yaml(
@@ -807,7 +794,7 @@ jobs:
 ",
     );
     env.cmd().args(["up", "-f"]).arg(&path).assert().success();
-    assert_eq!(job_json(&env, "toggler")["status"], "active");
+    assert_eq!(env.job("toggler")["status"], "active");
 
     // Key removed -> tri-state None: the current runtime status is
     // respected and the manifest is a noop.
@@ -827,7 +814,7 @@ jobs:
         .assert()
         .success()
         .stdout(predicate::str::contains("No changes"));
-    assert_eq!(job_json(&env, "toggler")["status"], "active");
+    assert_eq!(env.job("toggler")["status"], "active");
 }
 
 #[test]
@@ -866,7 +853,7 @@ fn missing_state_file_does_not_let_same_named_manifest_cross_prune() {
         .stderr(predicate::str::contains("no state file confirms"));
 
     // A's job survived.
-    let backup = job_json(&env, "backup");
+    let backup = env.job("backup");
     assert_eq!(backup["action"]["command"], "echo A");
 
     // And B's `down` must not destroy it either.
@@ -875,7 +862,7 @@ fn missing_state_file_does_not_let_same_named_manifest_cross_prune() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("no state file confirms"));
-    job_json(&env, "backup");
+    env.job("backup");
 }
 
 #[test]

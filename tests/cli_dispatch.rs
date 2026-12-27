@@ -3,80 +3,14 @@ mod helpers;
 use std::fs;
 use std::process::{Command as StdCommand, Stdio};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use fs4::fs_std::FileExt;
-use helpers::TestEnv;
+use helpers::{TestEnv, binary, wait_for};
 use serde_json::Value;
 
-fn add_job_json(env: &TestEnv, args: &[&str]) -> Value {
-    let output = env
-        .cmd()
-        .args(args)
-        .output()
-        .expect("failed to run add command");
-    assert!(output.status.success(), "add command should succeed");
-    serde_json::from_slice(&output.stdout).expect("valid add JSON")
-}
-
-fn read_jobs_json(env: &TestEnv) -> Value {
-    serde_json::from_str(&fs::read_to_string(jobs_file(env)).expect("read jobs.json"))
-        .expect("valid jobs.json")
-}
-
-fn write_jobs_json(env: &TestEnv, value: &Value) {
-    fs::write(
-        jobs_file(env),
-        serde_json::to_string_pretty(value).expect("serialize jobs.json"),
-    )
-    .expect("write jobs.json");
-}
-
-fn jobs_file(env: &TestEnv) -> std::path::PathBuf {
-    env.home().join("jobs.json")
-}
-
-#[allow(deprecated)]
-fn bin_path() -> std::path::PathBuf {
-    assert_cmd::cargo::cargo_bin("schedx")
-}
-
 fn run_version_command() -> String {
-    format!("\"{}\" --version", bin_path().display())
-}
-
-fn history_json(env: &TestEnv, job: &str) -> Vec<Value> {
-    let output = env
-        .cmd()
-        .args(["history", job, "--limit", "200", "--json"])
-        .output()
-        .expect("failed to run history command");
-    assert!(output.status.success(), "history command should succeed");
-    serde_json::from_slice(&output.stdout).expect("valid history JSON")
-}
-
-fn get_json(env: &TestEnv, job: &str) -> Value {
-    let output = env
-        .cmd()
-        .args(["get", job, "--json"])
-        .output()
-        .expect("failed to run get command");
-    assert!(output.status.success(), "get command should succeed");
-    serde_json::from_slice(&output.stdout).expect("valid get JSON")
-}
-
-fn wait_for<F>(timeout: Duration, mut predicate: F)
-where
-    F: FnMut() -> bool,
-{
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if predicate() {
-            return;
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-    panic!("condition not met within {timeout:?}");
+    format!("\"{}\" --version", binary().display())
 }
 
 #[test]
@@ -84,32 +18,27 @@ fn dispatch_runs_due_job_once_and_records_logs() {
     let env = TestEnv::new();
     let bin_cmd = run_version_command();
 
-    add_job_json(
-        &env,
-        &[
-            "add",
-            "every 1s",
-            "--run",
-            &bin_cmd,
-            "--name",
-            "scheduled-version",
-            "--json",
-        ],
-    );
+    env.json(&[
+        "add",
+        "every 1s",
+        "--run",
+        &bin_cmd,
+        "--name",
+        "scheduled-version",
+        "--json",
+    ]);
 
     thread::sleep(Duration::from_millis(1200));
 
     env.cmd().args(["_dispatch"]).assert().success();
 
-    wait_for(Duration::from_secs(3), || {
-        history_json(&env, "scheduled-version").len() == 1
-    });
+    wait_for(|| env.history("scheduled-version").len() == 1);
 
-    let history = history_json(&env, "scheduled-version");
+    let history = env.history("scheduled-version");
     assert_eq!(history.len(), 1);
     assert_eq!(history[0]["status"], "success");
 
-    let details = get_json(&env, "scheduled-version");
+    let details = env.job("scheduled-version");
     assert_eq!(details["run_count"], 1);
     assert_eq!(details["last_run_status"], "success");
 
@@ -130,21 +59,18 @@ fn dispatch_runs_due_job_once_and_records_logs() {
 fn dispatch_records_overlap_once_per_missed_due_occurrence() {
     let env = TestEnv::new();
     let bin_cmd = run_version_command();
-    let add_json = add_job_json(
-        &env,
-        &[
-            "add",
-            "every 10s",
-            "--run",
-            &bin_cmd,
-            "--name",
-            "overlap-claim",
-            "--json",
-        ],
-    );
+    let add_json = env.json(&[
+        "add",
+        "every 10s",
+        "--run",
+        &bin_cmd,
+        "--name",
+        "overlap-claim",
+        "--json",
+    ]);
     let job_id = add_json["id"].as_str().expect("job id").to_string();
 
-    let mut jobs = read_jobs_json(&env);
+    let mut jobs = env.saved_state();
     let now = chrono::Utc::now();
     let created_at = (now - chrono::Duration::seconds(48)).to_rfc3339();
     let claimed_for = (now - chrono::Duration::seconds(38)).to_rfc3339();
@@ -156,7 +82,7 @@ fn dispatch_records_overlap_once_per_missed_due_occurrence() {
         "scheduled_for": claimed_for,
         "claimed_at": claimed_for,
     });
-    write_jobs_json(&env, &jobs);
+    env.save_state(&jobs);
 
     let lock_path = env.home().join("locks").join(format!("job-{job_id}.lock"));
     fs::create_dir_all(lock_path.parent().expect("lock parent")).expect("create lock parent");
@@ -166,36 +92,33 @@ fn dispatch_records_overlap_once_per_missed_due_occurrence() {
     env.cmd().args(["_dispatch"]).assert().success();
     env.cmd().args(["_dispatch"]).assert().success();
 
-    let history = history_json(&env, "overlap-claim");
+    let history = env.history("overlap-claim");
     let skipped: Vec<_> = history
         .iter()
         .filter(|record| record["status"] == "skipped_overlap")
         .collect();
     assert_eq!(skipped.len(), 3);
 
-    let details = get_json(&env, "overlap-claim");
+    let details = env.job("overlap-claim");
     assert_eq!(details["run_count"], 0);
 }
 
 #[test]
-fn repair_recovers_stale_claim_without_incrementing_run_count() {
+fn dead_run_is_recorded_without_incrementing_run_count() {
     let env = TestEnv::new();
     let bin_cmd = run_version_command();
-    let add_json = add_job_json(
-        &env,
-        &[
-            "add",
-            "every 10s",
-            "--run",
-            &bin_cmd,
-            "--name",
-            "stale-claim",
-            "--json",
-        ],
-    );
+    let add_json = env.json(&[
+        "add",
+        "every 10s",
+        "--run",
+        &bin_cmd,
+        "--name",
+        "stale-claim",
+        "--json",
+    ]);
     let job_id = add_json["id"].as_str().expect("job id").to_string();
 
-    let mut jobs = read_jobs_json(&env);
+    let mut jobs = env.saved_state();
     let now = chrono::Utc::now();
     let created_at = (now - chrono::Duration::seconds(48)).to_rfc3339();
     let claimed_for = (now - chrono::Duration::seconds(38)).to_rfc3339();
@@ -208,19 +131,20 @@ fn repair_recovers_stale_claim_without_incrementing_run_count() {
         "scheduled_for": claimed_for,
         "claimed_at": claimed_at,
     });
-    write_jobs_json(&env, &jobs);
+    env.save_state(&jobs);
 
-    env.cmd().args(["repair", "--json"]).assert().success();
+    // Exits with 1 because no scheduler runs, which it cannot fix here.
+    env.cmd().args(["doctor", "--fix"]).assert().code(1);
 
-    let history = history_json(&env, "stale-claim");
+    let history = env.history("stale-claim");
     assert_eq!(history.len(), 1);
     assert_eq!(history[0]["status"], "internal_error");
 
-    let details = get_json(&env, "stale-claim");
+    let details = env.job("stale-claim");
     assert_eq!(details["run_count"], 0);
     assert_eq!(details["last_run_status"], "internal_error");
 
-    let jobs = read_jobs_json(&env);
+    let jobs = env.saved_state();
     assert!(jobs["jobs"][&job_id]["in_flight"].is_null());
 }
 
@@ -228,48 +152,42 @@ fn repair_recovers_stale_claim_without_incrementing_run_count() {
 fn one_shot_stale_claim_retries_after_recovery() {
     let env = TestEnv::new();
     let bin_cmd = run_version_command();
-    let add_json = add_job_json(
-        &env,
-        &[
-            "add",
-            "in 1s",
-            "--run",
-            &bin_cmd,
-            "--name",
-            "retry-oneshot",
-            "--json",
-        ],
-    );
+    let add_json = env.json(&[
+        "add",
+        "in 1s",
+        "--run",
+        &bin_cmd,
+        "--name",
+        "retry-oneshot",
+        "--json",
+    ]);
     let job_id = add_json["id"].as_str().expect("job id").to_string();
 
     thread::sleep(Duration::from_millis(1200));
 
-    let mut jobs = read_jobs_json(&env);
+    let mut jobs = env.saved_state();
     let fire_at = jobs["jobs"][&job_id]["schedule"]["fire_at"]
         .as_str()
         .expect("fire_at")
         .to_string();
-    let claimed_at = (chrono::Utc::now() - chrono::Duration::seconds(20)).to_rfc3339();
+    let claimed_at = (chrono::Utc::now() - chrono::Duration::seconds(40)).to_rfc3339();
     jobs["jobs"][&job_id]["in_flight"] = serde_json::json!({
         "run_id": "claim-oneshot",
         "scheduled_for": fire_at,
         "claimed_at": claimed_at,
     });
     jobs["jobs"][&job_id]["last_scheduled_at"] = Value::Null;
-    write_jobs_json(&env, &jobs);
+    env.save_state(&jobs);
 
-    env.cmd().args(["repair"]).assert().success();
     env.cmd().args(["_dispatch"]).assert().success();
 
-    wait_for(Duration::from_secs(3), || {
-        history_json(&env, "retry-oneshot").len() >= 2
-    });
+    wait_for(|| env.history("retry-oneshot").len() >= 2);
 
-    let history = history_json(&env, "retry-oneshot");
+    let history = env.history("retry-oneshot");
     assert_eq!(history[0]["status"], "success");
     assert_eq!(history[1]["status"], "internal_error");
 
-    let details = get_json(&env, "retry-oneshot");
+    let details = env.job("retry-oneshot");
     assert_eq!(details["status"], "completed");
     assert_eq!(details["run_count"], 1);
 }
@@ -278,30 +196,27 @@ fn one_shot_stale_claim_retries_after_recovery() {
 fn list_and_get_json_reflect_skipped_due_runs() {
     let env = TestEnv::new();
     let bin_cmd = run_version_command();
-    let add_json = add_job_json(
-        &env,
-        &[
-            "add",
-            "every 10s",
-            "--run",
-            &bin_cmd,
-            "--name",
-            "next-run-skip",
-            "--json",
-        ],
-    );
+    let add_json = env.json(&[
+        "add",
+        "every 10s",
+        "--run",
+        &bin_cmd,
+        "--name",
+        "next-run-skip",
+        "--json",
+    ]);
     let job_id = add_json["id"].as_str().expect("job id").to_string();
 
-    let mut jobs = read_jobs_json(&env);
+    let mut jobs = env.saved_state();
     let now = chrono::Utc::now();
     let created_at = (now - chrono::Duration::seconds(25)).to_rfc3339();
     jobs["jobs"][&job_id]["created_at"] = Value::String(created_at.clone());
     jobs["jobs"][&job_id]["updated_at"] = Value::String(created_at);
     jobs["jobs"][&job_id]["last_scheduled_at"] = Value::Null;
     jobs["jobs"][&job_id]["skip_remaining"] = Value::from(1);
-    write_jobs_json(&env, &jobs);
+    env.save_state(&jobs);
 
-    let details = get_json(&env, "next-run-skip");
+    let details = env.job("next-run-skip");
     let next_run =
         chrono::DateTime::parse_from_rfc3339(details["next_run"].as_str().expect("next_run"))
             .expect("next run timestamp")
@@ -330,21 +245,18 @@ fn list_and_get_json_reflect_skipped_due_runs() {
 #[test]
 fn daemon_stop_keeps_started_exec_alive() {
     let env = TestEnv::new();
-    add_job_json(
-        &env,
-        &[
-            "add",
-            "in 1s",
-            "--run",
-            "sleep 2; printf daemon-detach",
-            "--shell",
-            "--name",
-            "daemon-detach",
-            "--json",
-        ],
-    );
+    env.json(&[
+        "add",
+        "in 1s",
+        "--run",
+        "sleep 2; printf daemon-detach",
+        "--shell",
+        "--name",
+        "daemon-detach",
+        "--json",
+    ]);
 
-    let mut daemon = StdCommand::new(bin_path());
+    let mut daemon = StdCommand::new(binary());
     daemon
         .env("SCHEDX_HOME", env.home())
         .env("SCHEDX_BACKEND", "none")
@@ -364,8 +276,8 @@ fn daemon_stop_keeps_started_exec_alive() {
     let status = child.wait().expect("wait for daemon");
     assert!(status.success(), "daemon should exit successfully");
 
-    wait_for(Duration::from_secs(5), || {
-        history_json(&env, "daemon-detach")
+    wait_for(|| {
+        env.history("daemon-detach")
             .iter()
             .any(|record| record["status"] == "success")
     });

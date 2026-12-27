@@ -43,6 +43,20 @@ pub struct AppConfig {
     /// Number of consecutive failures before a job is flagged in `list` and `doctor`.
     #[serde(default = "default_consecutive_failure_threshold")]
     pub consecutive_failure_threshold: u32,
+    /// Days of run history to keep.
+    #[serde(default = "default_history_retention_days")]
+    pub history_retention_days: u32,
+    /// Largest log kept per run, in megabytes (the end of the output wins).
+    #[serde(default = "default_max_log_mb")]
+    pub max_log_mb: u32,
+}
+
+fn default_history_retention_days() -> u32 {
+    90
+}
+
+fn default_max_log_mb() -> u32 {
+    10
 }
 
 fn default_backup_count() -> u32 {
@@ -70,7 +84,7 @@ fn default_archive_after_hours() -> u64 {
 }
 
 fn default_consecutive_failure_threshold() -> u32 {
-    5
+    3
 }
 
 impl Default for AppConfig {
@@ -88,6 +102,8 @@ impl Default for AppConfig {
             max_concurrent_fallbacks: default_max_concurrent_fallbacks(),
             archive_after_hours: default_archive_after_hours(),
             consecutive_failure_threshold: default_consecutive_failure_threshold(),
+            history_retention_days: default_history_retention_days(),
+            max_log_mb: default_max_log_mb(),
         }
     }
 }

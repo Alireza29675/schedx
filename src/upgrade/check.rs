@@ -25,7 +25,8 @@ const FETCH_TIMEOUT: Duration = Duration::from_millis(100);
 /// Returns an update hint string if a newer version is known, or None.
 /// Never blocks for more than ~100ms. Never errors.
 pub fn maybe_hint(json_mode: bool) -> Option<String> {
-    if json_mode || !std::io::stderr().is_terminal() {
+    let disabled = std::env::var_os("SCHEDX_NO_UPDATE_CHECK").is_some();
+    if disabled || json_mode || !std::io::stderr().is_terminal() {
         return None;
     }
 

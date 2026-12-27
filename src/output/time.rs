@@ -75,30 +75,14 @@ pub fn format_duration_human(total_secs: u64) -> String {
     }
 }
 
-/// Format a compact duration string (no "and"), for schedule descriptions.
-pub fn format_duration_short(total_secs: u64) -> String {
-    if total_secs < 60 {
-        return format!("{total_secs}s");
+/// Format how long a run took: `"0.4s"`, `"12s"`, `"3m 5s"`.
+pub fn format_seconds_short(milliseconds: i64) -> String {
+    let milliseconds = milliseconds.max(0).unsigned_abs();
+    if milliseconds < 9_950 {
+        let tenths = (milliseconds + 50) / 100;
+        return format!("{}.{}s", tenths / 10, tenths % 10);
     }
-    let days = total_secs / 86400;
-    let hours = (total_secs % 86400) / 3600;
-    let mins = (total_secs % 3600) / 60;
-
-    if days > 0 {
-        if hours > 0 {
-            format!("{days}d {hours}h")
-        } else {
-            format!("{days}d")
-        }
-    } else if hours > 0 {
-        if mins > 0 {
-            format!("{hours}h {mins}m")
-        } else {
-            format!("{hours}h")
-        }
-    } else {
-        format!("{mins}m")
-    }
+    crate::schedule::duration::format_seconds((milliseconds + 500) / 1_000)
 }
 
 /// English ordinal suffix for a day number.

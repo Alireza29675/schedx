@@ -14,7 +14,7 @@ fn list_empty() {
         .args(["list"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("No jobs found"));
+        .stdout(predicate::str::contains("No jobs"));
 }
 
 #[test]
@@ -60,7 +60,7 @@ fn list_filter_by_status() {
         .args(["list", "--status", "paused"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("No jobs found"));
+        .stdout(predicate::str::contains("No jobs"));
 }
 
 #[test]
@@ -169,11 +169,11 @@ fn overdue_jobs_are_labeled_due_not_next() {
         .args(["list"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("Due:"));
+        .stdout(predicate::str::contains("due now"));
 
     env.cmd()
         .args(["get", "overdue-job"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("Due:"));
+        .stdout(predicate::str::contains("due now"));
 }

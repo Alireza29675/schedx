@@ -11,7 +11,7 @@ fn history_empty() {
         .args(["history"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("No history records found"));
+        .stdout(predicate::str::contains("No runs yet"));
 }
 
 #[test]

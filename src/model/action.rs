@@ -12,6 +12,8 @@ pub enum Action {
     Prompt {
         text: String,
         agent: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workdir: Option<String>,
     },
     Webhook {
         url: String,
@@ -29,22 +31,24 @@ impl Action {
             Self::Webhook { .. } => "webhook",
         }
     }
+
+    pub fn workdir(&self) -> Option<&str> {
+        match self {
+            Self::Run { workdir, .. } | Self::Prompt { workdir, .. } => workdir.as_deref(),
+            Self::Webhook { .. } => None,
+        }
+    }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum HttpMethod {
     Get,
+    #[default]
     Post,
     Put,
     Patch,
     Delete,
-}
-
-impl Default for HttpMethod {
-    fn default() -> Self {
-        Self::Post
-    }
 }
 
 impl std::fmt::Display for HttpMethod {

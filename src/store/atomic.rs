@@ -1,10 +1,13 @@
 use std::fs;
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 
 use super::paths::set_file_permissions;
+
+static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Atomically write `data` to `target` via temp-file + rename.
 ///
@@ -20,16 +23,29 @@ pub fn atomic_write(target: &Path, data: &[u8]) -> Result<()> {
     fs::create_dir_all(parent)
         .with_context(|| format!("failed to create parent dir: {}", parent.display()))?;
 
+    // Unique per process and call, so concurrent writers never share a temp file.
     let temp_path = parent.join(format!(
-        ".{}.tmp",
-        target.file_name().map_or_else(
-            || "unknown".to_string(),
-            |n| n.to_string_lossy().to_string()
-        )
+        ".{}.{}-{}.tmp",
+        target
+            .file_name()
+            .map_or_else(|| "unknown".into(), |n| n.to_string_lossy()),
+        std::process::id(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed),
     ));
 
+    let result = write_and_rename(&temp_path, target, data);
+    if result.is_err() {
+        fs::remove_file(&temp_path).ok();
+        return result;
+    }
+
+    // fsync parent directory
+    fsync_dir(parent)
+}
+
+fn write_and_rename(temp_path: &Path, target: &Path, data: &[u8]) -> Result<()> {
     // Write to temp file
-    let mut file = fs::File::create(&temp_path)
+    let mut file = create_private(temp_path)
         .with_context(|| format!("failed to create temp file: {}", temp_path.display()))?;
     file.write_all(data)
         .with_context(|| format!("failed to write temp file: {}", temp_path.display()))?;
@@ -39,21 +55,28 @@ pub fn atomic_write(target: &Path, data: &[u8]) -> Result<()> {
     drop(file);
 
     // Set secure permissions before rename
-    set_file_permissions(&temp_path)?;
+    set_file_permissions(temp_path)?;
 
     // Atomic rename
-    fs::rename(&temp_path, target).with_context(|| {
+    fs::rename(temp_path, target).with_context(|| {
         format!(
             "failed to rename {} -> {}",
             temp_path.display(),
             target.display()
         )
-    })?;
+    })
+}
 
-    // fsync parent directory
-    fsync_dir(parent)?;
-
-    Ok(())
+/// Create a file that is owner-only from its first byte.
+fn create_private(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
 }
 
 /// Write JSON value atomically.

@@ -15,7 +15,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::manifest::JobSpec;
+use crate::model::spec::JobSpec;
 use crate::store::atomic::atomic_write_json;
 use crate::store::paths;
 
@@ -57,6 +57,23 @@ pub fn save_manifest_state(state: &ManifestState) -> Result<()> {
         .with_context(|| format!("failed to save manifest state {}", path.display()))
 }
 
+/// Every manifest that has been applied, by name. Unreadable state files are
+/// left out; `up` reports them when it needs them.
+pub fn load_all_manifest_states() -> Result<Vec<ManifestState>> {
+    let dir = paths::manifests_dir()?;
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut states: Vec<ManifestState> = fs::read_dir(dir)?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .filter_map(|path| load_manifest_state_at(&path).ok().flatten())
+        .collect();
+    states.sort_by(|a, b| a.manifest_name.cmp(&b.manifest_name));
+    Ok(states)
+}
+
 /// Delete a manifest's state file. Missing file is not an error
 /// (`down` is idempotent).
 pub fn delete_manifest_state(manifest_name: &str) -> Result<()> {
@@ -87,19 +104,12 @@ mod tests {
     use crate::model::action::Action;
 
     fn sample_state(dir: &Path) -> (ManifestState, PathBuf) {
-        let spec = JobSpec {
-            schedule_input: "every 1h".to_string(),
-            action: Action::Run {
-                command: "echo hi".to_string(),
-                shell: false,
-                workdir: None,
-            },
-            timeout_seconds: Some(60),
-            tags: vec!["t".to_string()],
-            paused: None,
-            on_failure: None,
-            on_failure_shell: false,
+        let action = Action::Run {
+            command: "echo hi".to_string(),
+            shell: false,
+            workdir: None,
         };
+        let spec = JobSpec::new("every 1h", action);
         let now = Utc::now();
         let state = ManifestState {
             schema_version: MANIFEST_STATE_SCHEMA_VERSION,

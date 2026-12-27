@@ -17,9 +17,8 @@ fn schedule_every_zero_rejected() {
 }
 
 #[test]
-fn schedule_every_minutes_max() {
+fn schedule_every_any_number_of_minutes() {
     let env = TestEnv::new();
-    // 59m is valid
     env.cmd()
         .args([
             "add",
@@ -32,11 +31,12 @@ fn schedule_every_minutes_max() {
         .assert()
         .success();
 
-    // 60m is invalid
+    // 90m has no cron equivalent, but works all the same
     env.cmd()
-        .args(["add", "every 60m", "--run", "echo test"])
+        .args(["add", "every 90m", "--run", "echo test"])
         .assert()
-        .failure();
+        .success()
+        .stdout(predicate::str::contains("Every 1h 30m"));
 }
 
 #[test]
@@ -71,7 +71,7 @@ fn schedule_iso_datetime() {
         ])
         .assert()
         .success()
-        .stdout(predicate::str::contains("Created job future-job"));
+        .stdout(predicate::str::contains("Added future-job"));
 }
 
 #[test]
@@ -126,7 +126,7 @@ fn schedule_bare_seconds_oneshot() {
         .args(["add", "10s", "--run", "echo quick", "--name", "quick"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("Created job quick"));
+        .stdout(predicate::str::contains("Added quick"));
 }
 
 #[test]
@@ -136,7 +136,7 @@ fn schedule_bare_minutes_oneshot() {
         .args(["add", "5m", "--run", "echo fivemin", "--name", "fivemin"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("Created job fivemin"));
+        .stdout(predicate::str::contains("Added fivemin"));
 }
 
 #[test]

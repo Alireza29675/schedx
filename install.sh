@@ -122,14 +122,11 @@ main() {
     echo ""
     echo "Run 'schedx --help' to get started."
 
-    # Set up backend dispatcher (systemd/launchd timer) automatically
     echo ""
-    echo "Setting up scheduler backend..."
-    if "$INSTALL_DIR/schedx" repair --quiet 2>/dev/null; then
-        echo "Scheduler backend configured."
-    else
-        echo "Note: Could not configure scheduler backend automatically."
-        echo "Run 'schedx repair' after ensuring systemd/launchd is available."
+    echo "Installing the system service that runs the jobs..."
+    if ! "$INSTALL_DIR/schedx" service install; then
+        echo "Note: Without the service, run 'schedx daemon' to have jobs run."
+        echo "'schedx doctor' tells you what is missing."
     fi
 
     # Offer to set up agent skills (only in interactive terminals)

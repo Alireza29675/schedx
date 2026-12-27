@@ -20,6 +20,14 @@ pub fn load_config() -> Result<AppConfig> {
     Ok(config)
 }
 
+/// For the scheduler: a broken config file must not stop every job.
+pub fn load_config_or_default() -> AppConfig {
+    load_config().unwrap_or_else(|e| {
+        eprintln!("using default configuration: {e:#}");
+        AppConfig::default()
+    })
+}
+
 /// Save the config atomically.
 pub fn save_config(config: &AppConfig) -> Result<()> {
     let path = paths::config_file()?;

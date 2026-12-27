@@ -85,8 +85,8 @@ fn set_executable(_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Perform a binary upgrade to the given version. Returns `(install_path, checksum_hex)`.
-pub fn execute(version: &str) -> Result<(String, String)> {
+/// Perform a binary upgrade to the given version.
+pub fn execute(version: &str) -> Result<()> {
     let target = upgrade::detect_target()?;
     let archive_name = format!("schedx-{target}.tar.gz");
 
@@ -107,20 +107,20 @@ pub fn execute(version: &str) -> Result<(String, String)> {
         );
     }
 
-    println!("Downloading {archive_name}...");
+    eprintln!("Downloading {archive_name}...");
     let archive_bytes = download_asset(version, &archive_name)?;
 
-    println!("Downloading checksums.txt...");
+    eprintln!("Downloading checksums.txt...");
     let checksums_bytes = download_asset(version, "checksums.txt")?;
     let checksums_txt = String::from_utf8(checksums_bytes).context("checksums.txt is not UTF-8")?;
 
-    print!("Verifying checksum... ");
+    eprint!("Verifying checksum... ");
     let digest = verify_checksum(&archive_bytes, &checksums_txt, &archive_name)?;
-    println!("verified (SHA-256: {digest})");
+    eprintln!("verified (SHA-256: {digest})");
 
-    println!("Installing to {}...", install_path.display());
+    eprintln!("Installing to {}...", install_path.display());
     let binary = extract_binary(&archive_bytes)?;
     replace_binary(&install_path, &binary)?;
 
-    Ok((install_path.display().to_string(), digest))
+    Ok(())
 }

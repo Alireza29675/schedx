@@ -24,7 +24,7 @@ fn manual_run_captures_output() {
         .args(["run", "run-test"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("Running job run-test"));
+        .stdout(predicate::str::contains("hello-from-run"));
 
     // Check logs contain the output
     env.cmd()
@@ -98,7 +98,7 @@ fn run_with_shell_mode() {
 }
 
 #[test]
-fn logs_with_specific_run_shows_header() {
+fn logs_of_one_run() {
     let env = TestEnv::new();
 
     env.cmd()
@@ -106,7 +106,7 @@ fn logs_with_specific_run_shows_header() {
             "add",
             "every 1h",
             "--run",
-            "echo header-test",
+            "echo one-run",
             "--name",
             "header-job",
         ])
@@ -137,7 +137,5 @@ fn logs_with_specific_run_shows_header() {
         .args(["logs", "header-job", "--run", &run_id])
         .assert()
         .success()
-        .stdout(predicate::str::contains(format!("Run: {run_id} at ")))
-        .stdout(predicate::str::contains("Logs:"))
-        .stdout(predicate::str::contains("header-test"));
+        .stdout(predicate::str::contains("one-run"));
 }

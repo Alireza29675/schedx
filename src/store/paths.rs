@@ -5,9 +5,15 @@ use anyhow::{Context, Result};
 /// Resolve the schedx home directory.
 /// Priority: `SCHEDX_HOME` env var > `~/.schedx`.
 pub fn schedx_home() -> Result<PathBuf> {
-    if let Ok(home) = std::env::var("SCHEDX_HOME") {
-        return Ok(PathBuf::from(home));
+    if let Some(home) = std::env::var_os("SCHEDX_HOME").filter(|h| !h.is_empty()) {
+        // Absolute, because runs change directory and the scheduler service
+        // starts somewhere else entirely.
+        return std::path::absolute(home).context("invalid SCHEDX_HOME");
     }
+    default_home()
+}
+
+pub fn default_home() -> Result<PathBuf> {
     let home = dirs::home_dir().context("could not determine home directory")?;
     Ok(home.join(".schedx"))
 }
@@ -52,6 +58,29 @@ pub fn job_lock_path(job_id: &str) -> Result<PathBuf> {
     Ok(locks_dir()?.join(format!("job-{job_id}.lock")))
 }
 
+pub fn history_lock_path() -> Result<PathBuf> {
+    Ok(locks_dir()?.join("history.lock"))
+}
+
+/// Records of runs in progress, one per job.
+pub fn running_dir() -> Result<PathBuf> {
+    Ok(schedx_home()?.join("running"))
+}
+
+/// Written on every scheduler tick; its age tells whether schedx is alive.
+pub fn heartbeat_file() -> Result<PathBuf> {
+    Ok(schedx_home()?.join("heartbeat.json"))
+}
+
+/// Diagnostics from background processes that have no terminal.
+pub fn internal_log_file() -> Result<PathBuf> {
+    Ok(schedx_home()?.join("schedx.log"))
+}
+
+pub fn dashboard_token_file() -> Result<PathBuf> {
+    Ok(schedx_home()?.join("dashboard-token"))
+}
+
 pub fn update_check_file() -> Result<PathBuf> {
     Ok(schedx_home()?.join("update-check.json"))
 }
@@ -73,6 +102,7 @@ pub fn ensure_dirs() -> Result<()> {
         home.join("logs"),
         home.join("locks"),
         home.join("manifests"),
+        home.join("running"),
     ] {
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("failed to create directory: {}", dir.display()))?;

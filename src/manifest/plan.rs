@@ -9,10 +9,11 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 
+use crate::manifest::Manifest;
 use crate::manifest::parse::ManifestIssue;
 use crate::manifest::state::ManifestState;
-use crate::manifest::{JobSpec, Manifest};
 use crate::model::job::{Job, JobState, JobStatus};
+use crate::model::spec::JobSpec;
 use crate::schedule::parser::parse_schedule;
 
 /// What `up` will do, in apply order.
@@ -26,9 +27,6 @@ pub enum PlanAction {
         name: String,
         job_id: String,
         spec: JobSpec,
-        /// Desired schedule string differs from the live one — apply
-        /// resets `last_scheduled_at` to avoid a catch-up burst.
-        schedule_changed: bool,
         reason: UpdateReason,
     },
     /// Declared job needs a fresh id: the recorded live job is gone
@@ -275,7 +273,7 @@ fn plan_for_owned(
     // A completed one-shot cannot be revived in place (`completed` is
     // terminal); a changed spec means a fresh job. Its run history
     // survives in run-history.jsonl.
-    if job.status == JobStatus::Completed {
+    if is_done(job) {
         return PlanAction::Recreate {
             name: name.to_string(),
             spec: spec.clone(),
@@ -291,9 +289,13 @@ fn plan_for_owned(
         name: name.to_string(),
         job_id: job_id.to_string(),
         spec: spec.clone(),
-        schedule_changed: spec.schedule_input != job.schedule_input,
         reason,
     }
+}
+
+/// A one-shot that has run. It stays done, also once it is archived.
+fn is_done(job: &Job) -> bool {
+    job.is_one_shot() && matches!(job.status, JobStatus::Completed | JobStatus::Archived)
 }
 
 /// Does the live job already match the desired spec?
@@ -304,7 +306,7 @@ fn matches(
     manifest_name: &str,
     default_timeout_seconds: u64,
 ) -> bool {
-    let status_ok = if job.is_one_shot() && job.status == JobStatus::Completed {
+    let status_ok = if is_done(job) {
         // A completed one-shot already ran; re-running `up` with an
         // unchanged spec must not re-fire it.
         true
@@ -319,12 +321,7 @@ fn matches(
     };
 
     status_ok
-        && job.schedule_input == spec.schedule_input
-        && job.action == spec.action
-        && job.timeout_seconds == spec.timeout_seconds.unwrap_or(default_timeout_seconds)
-        && job.tags == spec.tags
-        && job.on_failure == spec.on_failure
-        && job.on_failure_shell == spec.on_failure_shell
+        && spec.describes(job, default_timeout_seconds)
         && job.name.as_deref() == Some(declared_name)
         && job.managed_by.as_deref() == Some(manifest_name)
 }
@@ -338,11 +335,7 @@ fn validate_schedule(
     issues: &mut Vec<ManifestIssue>,
 ) {
     if let Err(e) = parse_schedule(&spec.schedule_input, now) {
-        let message = format!("{e:#}");
-        issues.push(ManifestIssue::new(
-            format!("jobs.{name}"),
-            message.strip_prefix("Error: ").unwrap_or(&message),
-        ));
+        issues.push(ManifestIssue::from_error(format!("jobs.{name}"), &e));
     }
 }
 
@@ -357,53 +350,28 @@ mod tests {
     const DEFAULT_TIMEOUT: u64 = 300;
 
     fn spec(schedule: &str, command: &str) -> JobSpec {
-        JobSpec {
-            schedule_input: schedule.to_string(),
-            action: Action::Run {
-                command: command.to_string(),
-                shell: false,
-                workdir: None,
-            },
-            timeout_seconds: None,
-            tags: vec![],
-            paused: None,
-            on_failure: None,
-            on_failure_shell: false,
-        }
+        let action = Action::Run {
+            command: command.to_string(),
+            shell: false,
+            workdir: None,
+        };
+        JobSpec::new(schedule, action)
     }
 
     /// A live job exactly as `up` would have created it from `spec`.
     fn live_job(id: &str, name: &str, manifest: &str, spec: &JobSpec) -> Job {
         let now = Utc::now();
-        Job {
-            id: id.to_string(),
-            name: Some(name.to_string()),
-            status: match spec.paused {
-                Some(true) => JobStatus::Paused,
-                _ => JobStatus::Active,
-            },
-            schedule_input: spec.schedule_input.clone(),
-            schedule: parse_schedule(&spec.schedule_input, now)
-                .map(|p| p.to_job_schedule())
-                .unwrap_or(crate::model::schedule::JobSchedule::RecurringInterval {
-                    every_seconds: 3600,
-                }),
-            action: spec.action.clone(),
-            timeout_seconds: spec.timeout_seconds.unwrap_or(DEFAULT_TIMEOUT),
-            tags: spec.tags.clone(),
-            created_at: now,
-            updated_at: now,
-            last_scheduled_at: None,
-            last_run: None,
-            run_count: 0,
-            skip_remaining: 0,
-            in_flight: None,
-            on_failure: spec.on_failure.clone(),
-            on_failure_shell: spec.on_failure_shell,
-            completed_at: None,
-            consecutive_failures: 0,
-            managed_by: Some(manifest.to_string()),
-        }
+        // A past one-shot cannot be built, only have been built.
+        let buildable = JobSpec {
+            schedule_input: "every 1h".to_string(),
+            ..spec.clone()
+        };
+        let mut job = buildable
+            .build(id.to_string(), Some(name.to_string()), DEFAULT_TIMEOUT, now)
+            .unwrap();
+        job.schedule_input.clone_from(&spec.schedule_input);
+        job.managed_by = Some(manifest.to_string());
+        job
     }
 
     fn manifest(name: &str, jobs: Vec<(&str, JobSpec)>) -> Manifest {
@@ -498,14 +466,8 @@ mod tests {
         let p = plan(&m, Some(&prior), &live(vec![job])).unwrap();
         assert_eq!(p.actions.len(), 1);
         match &p.actions[0] {
-            PlanAction::Update {
-                job_id,
-                schedule_changed,
-                reason,
-                ..
-            } => {
+            PlanAction::Update { job_id, reason, .. } => {
                 assert_eq!(job_id, "id1");
-                assert!(schedule_changed);
                 assert_eq!(*reason, UpdateReason::SpecChanged);
             }
             other => panic!("expected update, got {other:?}"),
@@ -526,14 +488,7 @@ mod tests {
         let prior = recorded("demo", vec![("a", "id1", applied)]);
         let p = plan(&m, Some(&prior), &live(vec![job])).unwrap();
         match &p.actions[0] {
-            PlanAction::Update {
-                reason,
-                schedule_changed,
-                ..
-            } => {
-                assert_eq!(*reason, UpdateReason::Drift);
-                assert!(!schedule_changed);
-            }
+            PlanAction::Update { reason, .. } => assert_eq!(*reason, UpdateReason::Drift),
             other => panic!("expected drift update, got {other:?}"),
         }
     }

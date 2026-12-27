@@ -1,793 +1,629 @@
-use std::io::{Read, Write};
-use std::process::{Command, Stdio};
+//! Runs one job: claim check, attempts, bookkeeping, failure reaction.
+
+use std::process::Command;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 
 use crate::engine::lock::FileLock;
-use crate::engine::logger;
+use crate::engine::logger::{self, RunLog};
+use crate::engine::process::{self, Ending};
+use crate::engine::webhook;
+use crate::fail;
 use crate::model::action::Action;
+use crate::model::config::AppConfig;
 use crate::model::job::{Job, JobStatus};
 use crate::model::run_record::{LastRun, RunRecord, RunStatus, Trigger};
-use crate::store::config::load_config;
-use crate::store::history;
-use crate::store::paths;
-use crate::store::state;
+use crate::store::config::load_config_or_default;
+use crate::store::running::{self, RunningJob};
+use crate::store::{history, paths, state};
 use crate::util::id::new_run_id;
 
-const MAX_WEBHOOK_RESPONSE_LOG_BYTES: u64 = 256 * 1024;
+/// Longest wait between two attempts.
+const MAX_RETRY_DELAY: u64 = 3_600;
 
-/// Execute a single job run.
-///
-/// Returns `true` if the schedx process itself should exit 0 (job failure is not schedx failure).
-pub fn exec_job(job_id: &str, scheduled_for: DateTime<Utc>, trigger: Trigger) -> Result<bool> {
-    exec_job_with_run_id(job_id, scheduled_for, trigger, None)
+/// A one-shot whose runs keep vanishing (crash, power loss) is tried this
+/// often before it is given up.
+pub const MAX_LOST_ONE_SHOT_RUNS: u32 = 3;
+
+const FALLBACK_TIMEOUT: Duration = Duration::from_secs(60);
+
+pub struct RunRequest<'a> {
+    pub job_id: &'a str,
+    pub run_id: &'a str,
+    pub trigger: Trigger,
+    pub scheduled_for: DateTime<Utc>,
+    /// Copy the job's output to stdout while it runs.
+    pub echo: bool,
 }
 
-/// Execute a single job run.
-///
-/// Returns `true` if the schedx process itself should exit 0 (job failure is not schedx failure).
-#[allow(clippy::too_many_lines)]
-pub fn exec_job_with_run_id(
-    job_id: &str,
-    scheduled_for: DateTime<Utc>,
-    trigger: Trigger,
-    scheduled_run_id: Option<&str>,
-) -> Result<bool> {
-    let job = state::load_job(job_id)?;
-    let Some(job) = job else {
-        anyhow::bail!("Job not found: {job_id}");
+/// Execute a run. `None` when there was nothing to do: the claim is gone or
+/// the job was paused in the meantime.
+pub fn execute(request: &RunRequest) -> Result<Option<RunRecord>> {
+    let scheduled = request.trigger == Trigger::Scheduled;
+    let Some(_job_lock) = FileLock::job_within(request.job_id, Duration::from_secs(3))? else {
+        if scheduled {
+            release_claim_after_overlap(request)?;
+            return Ok(None);
+        }
+        fail!(Busy, "The job is already running. See: schedx status");
     };
 
-    if job.status != JobStatus::Active {
-        return Ok(true);
-    }
-
-    if trigger == Trigger::Scheduled {
-        let Some(run_id) = scheduled_run_id else {
-            anyhow::bail!("Missing --run-id for scheduled execution");
-        };
-        let claim_matches = job
-            .in_flight
-            .as_ref()
-            .is_some_and(|claim| claim.run_id == run_id && claim.scheduled_for == scheduled_for);
-        if !claim_matches {
-            return Ok(true);
-        }
-    }
-
-    // Try to acquire per-job lock (overlap prevention)
-    let Some(_job_lock) = FileLock::job_non_blocking(job_id)? else {
-        if trigger == Trigger::Manual {
-            let record = RunRecord {
-                run_id: new_run_id(),
-                job_id: job_id.to_string(),
-                trigger,
-                scheduled_for,
-                started_at: Utc::now(),
-                finished_at: Utc::now(),
-                status: RunStatus::SkippedOverlap,
-                exit_code: None,
-                log_path: String::new(),
-                failed_run_id: None,
-                error_message: None,
-            };
-            history::append_record(&record)?;
-        }
-        return Ok(true);
+    let Some(job) = take_job(request)? else {
+        return Ok(None);
     };
-
-    let run_id = scheduled_run_id.map_or_else(new_run_id, str::to_string);
-    let (log_file, log_path) = logger::create_log_file(job_id, &run_id)?;
+    let config = load_config_or_default();
     let started_at = Utc::now();
-
-    let result = execute_action(&job, log_file);
-
-    let finished_at = Utc::now();
-    let (status, exit_code, error_message) = match &result {
-        Ok((code, timed_out)) => {
-            if *timed_out {
-                (RunStatus::Timeout, *code, None)
-            } else if code == &Some(0) {
-                (RunStatus::Success, *code, None)
-            } else {
-                (RunStatus::Failed, *code, None)
-            }
-        }
-        Err(e) => {
-            // Write the error to the log file so `schedx logs` shows what went wrong.
-            let err_str = format!("{e:#}");
-            if let Ok(home) = paths::schedx_home() {
-                let abs_log = home.join(&log_path);
-                if let Ok(mut f) = std::fs::OpenOptions::new()
-                    .append(true)
-                    .create(true)
-                    .open(abs_log)
-                {
-                    use std::io::Write as _;
-                    writeln!(f, "[schedx internal error] {err_str}").ok();
-                }
-            }
-            (RunStatus::InternalError, None, Some(err_str))
-        }
-    };
-
-    // Update job state
-    let _lock = FileLock::state()?;
-    state::update_state(|s| {
-        if let Some(j) = s.jobs.get_mut(job_id) {
-            j.last_scheduled_at = Some(
-                j.last_scheduled_at
-                    .map_or(scheduled_for, |current| current.max(scheduled_for)),
-            );
-            if trigger == Trigger::Scheduled
-                && j.in_flight
-                    .as_ref()
-                    .is_some_and(|claim| claim.run_id == run_id)
-            {
-                j.in_flight = None;
-            }
-            j.run_count += 1;
-            j.updated_at = Utc::now();
-            j.last_run = Some(LastRun {
-                run_id: run_id.clone(),
-                started_at,
-                finished_at,
-                status,
-                exit_code,
-                log_path: log_path.clone(),
-                error_message: error_message.clone(),
-            });
-
-            // Track consecutive failures for alerting
-            if status.should_trigger_fallback() {
-                j.consecutive_failures = j.consecutive_failures.saturating_add(1);
-            } else if status == RunStatus::Success {
-                j.consecutive_failures = 0;
-            }
-
-            // One-shot completion
-            if j.is_one_shot() && !status.is_internal_error() {
-                j.status = JobStatus::Completed;
-                j.completed_at = Some(Utc::now());
-            }
-        }
-        Ok(())
+    let max_bytes = u64::from(config.max_log_mb) * 1024 * 1024;
+    let mut log = RunLog::create(&job.id, request.run_id, max_bytes, request.echo)?;
+    running::save(&RunningJob {
+        job_id: job.id.clone(),
+        run_id: request.run_id.to_string(),
+        trigger: request.trigger,
+        started_at,
+        pid: std::process::id(),
+        stop_requested: false,
     })?;
 
-    // Append history record
+    let outcome = run_attempts(&job, request, &config, &mut log);
+    log.finish();
+
     let record = RunRecord {
-        run_id: run_id.clone(),
-        job_id: job_id.to_string(),
-        trigger,
-        scheduled_for,
+        run_id: request.run_id.to_string(),
+        job_id: job.id.clone(),
+        job_name: job.name.clone(),
+        trigger: request.trigger,
+        scheduled_for: request.scheduled_for,
         started_at,
-        finished_at,
-        status,
-        exit_code,
-        log_path: log_path.clone(),
+        finished_at: Utc::now(),
+        status: outcome.status,
+        exit_code: outcome.exit_code,
+        log_path: log.relative_path.clone(),
         failed_run_id: None,
-        error_message: error_message.clone(),
+        error_message: outcome.error,
+        attempts: outcome.attempts,
     };
+    let saved = record_result(&record, outcome.interrupted);
+    running::clear(&job.id);
+    let streak = saved?;
     history::append_record(&record)?;
-
-    // Fire fallback if the job failed
-    if status.should_trigger_fallback() {
-        let _ = spawn_fallback(job_id, &run_id, status, exit_code, &log_path, scheduled_for);
+    if record.status.is_failure() {
+        report_failure(&record, streak);
     }
-
-    Ok(!status.is_internal_error())
+    Ok(Some(record))
 }
 
-/// Execute the job action, returning `(exit_code, timed_out)`.
-fn execute_action(job: &Job, log_file: std::fs::File) -> Result<(Option<i32>, bool)> {
-    match &job.action {
+/// Load the job and make sure this run is still wanted.
+fn take_job(request: &RunRequest) -> Result<Option<Job>> {
+    let Some(job) = state::load_job(request.job_id)? else {
+        fail!(NotFound, "Job not found: {}", request.job_id);
+    };
+    if request.trigger != Trigger::Scheduled {
+        return Ok(Some(job));
+    }
+    let claimed = |job: &Job| {
+        job.in_flight.as_ref().is_some_and(|claim| {
+            claim.run_id == request.run_id && claim.scheduled_for == request.scheduled_for
+        })
+    };
+    if !claimed(&job) {
+        return Ok(None);
+    }
+    if job.status != JobStatus::Active {
+        let _lock = FileLock::state()?;
+        state::update_state(|s| {
+            if let Some(job) = s.jobs.get_mut(request.job_id).filter(|job| claimed(job)) {
+                job.in_flight = None;
+            }
+            Ok(())
+        })?;
+        return Ok(None);
+    }
+    Ok(Some(job))
+}
+
+/// A manual run got in between the claim and its execution. Recurring jobs
+/// note the overlap; a one-shot stays pending and is picked up again.
+fn release_claim_after_overlap(request: &RunRequest) -> Result<()> {
+    let mut record = None;
+    {
+        let _lock = FileLock::state()?;
+        state::update_state(|s| {
+            let Some(job) = s.jobs.get_mut(request.job_id) else {
+                return Ok(());
+            };
+            if job
+                .in_flight
+                .as_ref()
+                .is_some_and(|claim| claim.run_id == request.run_id)
+            {
+                job.in_flight = None;
+                if !job.is_one_shot() {
+                    job.last_scheduled_at = job.last_scheduled_at.max(Some(request.scheduled_for));
+                    record = Some(skipped_overlap(job, request.scheduled_for, Utc::now()));
+                }
+            }
+            Ok(())
+        })?;
+    }
+    if let Some(record) = record {
+        history::append_record(&record)?;
+    }
+    Ok(())
+}
+
+pub fn skipped_overlap(job: &Job, scheduled_for: DateTime<Utc>, now: DateTime<Utc>) -> RunRecord {
+    RunRecord {
+        run_id: new_run_id(),
+        job_id: job.id.clone(),
+        job_name: job.name.clone(),
+        trigger: Trigger::Scheduled,
+        scheduled_for,
+        started_at: now,
+        finished_at: now,
+        status: RunStatus::SkippedOverlap,
+        exit_code: None,
+        log_path: String::new(),
+        failed_run_id: None,
+        error_message: Some("the previous run was still in progress".to_string()),
+        attempts: 0,
+    }
+}
+
+struct Outcome {
+    status: RunStatus,
+    exit_code: Option<i32>,
+    error: Option<String>,
+    attempts: u32,
+    /// Ended by something other than the user, such as a system shutdown.
+    interrupted: bool,
+}
+
+fn run_attempts(job: &Job, request: &RunRequest, config: &AppConfig, log: &mut RunLog) -> Outcome {
+    let mut attempt = 1;
+    loop {
+        let result = run_action(job, request, attempt, config, log);
+        let (status, exit_code, error) = match result {
+            Ok(Ending::Stopped) => return stopped(request, attempt, log),
+            Ok(Ending::Exited(0)) => (RunStatus::Success, Some(0), None),
+            Ok(Ending::Exited(code)) => (
+                RunStatus::Failed,
+                Some(code),
+                explain_exit(&job.action, code),
+            ),
+            Ok(Ending::TimedOut) => {
+                let limit = crate::schedule::duration::format_seconds(job.timeout_seconds);
+                log.note(&format!("stopped: exceeded the timeout of {limit}"));
+                (
+                    RunStatus::Timeout,
+                    None,
+                    Some(format!("exceeded the timeout of {limit}")),
+                )
+            }
+            Err(e) => {
+                let message = format!("{e:#}");
+                log.note(&format!("error: {message}"));
+                (RunStatus::InternalError, None, Some(message))
+            }
+        };
+
+        if status.is_failure() && attempt <= job.retries {
+            let delay = retry_delay(job.retry_delay_seconds, attempt);
+            log.note(&format!(
+                "attempt {attempt} of {} ended with {}, retrying in {}",
+                job.retries + 1,
+                exit_code.map_or_else(|| status.to_string(), |c| format!("exit code {c}")),
+                crate::schedule::duration::format_seconds(delay),
+            ));
+            log.pump();
+            if !process::sleep_unless_stopped(Duration::from_secs(delay)) {
+                return stopped(request, attempt, log);
+            }
+            attempt += 1;
+            continue;
+        }
+        return Outcome {
+            status,
+            exit_code,
+            error,
+            attempts: attempt,
+            interrupted: false,
+        };
+    }
+}
+
+fn retry_delay(base: u64, attempt: u32) -> u64 {
+    let factor = 1u64 << (attempt - 1).min(20);
+    base.saturating_mul(factor).min(MAX_RETRY_DELAY.max(base))
+}
+
+fn stopped(request: &RunRequest, attempts: u32, log: &mut RunLog) -> Outcome {
+    let on_request =
+        request.echo || running::get(request.job_id).is_some_and(|run| run.stop_requested);
+    let (status, reason) = if on_request {
+        (RunStatus::Cancelled, "stopped on request")
+    } else {
+        (
+            RunStatus::InternalError,
+            "interrupted by a termination signal (system shutdown or logout?)",
+        )
+    };
+    log.note(reason);
+    Outcome {
+        status,
+        exit_code: None,
+        error: Some(reason.to_string()),
+        attempts,
+        interrupted: !on_request,
+    }
+}
+
+/// Spell out exit codes that people otherwise have to look up.
+fn explain_exit(action: &Action, code: i32) -> Option<String> {
+    if let Action::Webhook { .. } = action {
+        return Some(match code {
+            1 => "request failed".to_string(),
+            status => format!("the server answered HTTP {status}"),
+        });
+    }
+    match code {
+        126 => Some("command is not executable (exit code 126)".to_string()),
+        127 => Some("command not found (exit code 127)".to_string()),
+        137 => Some("killed (exit code 137), possibly out of memory".to_string()),
+        129..=159 => Some(format!("killed by signal {}", code - 128)),
+        _ => None,
+    }
+}
+
+fn run_action(
+    job: &Job,
+    request: &RunRequest,
+    attempt: u32,
+    config: &AppConfig,
+    log: &mut RunLog,
+) -> Result<Ending> {
+    let timeout = Duration::from_secs(job.timeout_seconds);
+    let (mut cmd, stdin) = match &job.action {
         Action::Run {
             command,
             shell,
             workdir,
-        } => execute_run_action(
-            command,
-            *shell,
-            workdir.as_deref(),
-            job.timeout_seconds,
-            log_file,
-        ),
-        Action::Prompt { text, agent } => {
-            execute_prompt_action(text, agent.as_deref(), job.timeout_seconds, log_file)
+        } => {
+            let mut cmd = build_command(command, *shell)?;
+            enter_workdir(&mut cmd, workdir.as_deref())?;
+            (cmd, None)
+        }
+        Action::Prompt {
+            text,
+            agent,
+            workdir,
+        } => {
+            let (mut cmd, stdin) = build_agent_command(text, agent.as_deref(), config)?;
+            enter_workdir(&mut cmd, workdir.as_deref())?;
+            (cmd, stdin)
         }
         Action::Webhook {
             url,
             method,
             headers,
             body,
-        } => execute_webhook_action(
-            url,
-            *method,
-            headers,
-            body.as_deref(),
-            job.timeout_seconds,
-            log_file,
-        ),
-    }
-}
-
-#[allow(clippy::needless_pass_by_value)]
-fn execute_run_action(
-    command: &str,
-    shell: bool,
-    workdir: Option<&str>,
-    timeout_seconds: u64,
-    log_file: std::fs::File,
-) -> Result<(Option<i32>, bool)> {
-    let mut cmd = if shell {
-        let mut c = Command::new("/bin/sh");
-        c.args(["-lc", command]);
-        c
-    } else {
-        let argv = shell_words::split(command)
-            .with_context(|| format!("failed to parse command: {command}"))?;
-        if argv.is_empty() {
-            anyhow::bail!("empty command");
+        } => {
+            return webhook::call(
+                &webhook::Call {
+                    url: url.clone(),
+                    method: *method,
+                    headers: headers.clone(),
+                    body: body.clone(),
+                    timeout,
+                    allow_http: config.allow_insecure_http,
+                },
+                log,
+            );
         }
-        let mut c = Command::new(&argv[0]);
-        if argv.len() > 1 {
-            c.args(&argv[1..]);
-        }
-        c
     };
-
-    if let Some(dir) = workdir {
-        cmd.current_dir(dir);
-    }
-
-    let stdout_file = log_file.try_clone()?;
-    let stderr_file = log_file.try_clone()?;
-    cmd.stdout(Stdio::from(stdout_file));
-    cmd.stderr(Stdio::from(stderr_file));
-    isolate_child_process(&mut cmd);
-
-    let mut child = cmd.spawn().context("failed to spawn command")?;
-
-    // Timeout watchdog
-    let timeout = Duration::from_secs(timeout_seconds);
-    match wait_with_timeout(&mut child, timeout) {
-        Ok(status) => Ok((status.code(), false)),
-        Err(err) if is_timeout_error(&err) => {
-            kill_process(&mut child);
-            Ok((None, true))
-        }
-        Err(err) => Err(err),
-    }
+    cmd.envs(&job.env)
+        .env("SCHEDX_JOB_ID", &job.id)
+        .env("SCHEDX_JOB_NAME", job.display_name())
+        .env("SCHEDX_RUN_ID", request.run_id)
+        .env("SCHEDX_TRIGGER", request.trigger.to_string())
+        .env("SCHEDX_SCHEDULED_FOR", request.scheduled_for.to_rfc3339())
+        .env("SCHEDX_ATTEMPT", attempt.to_string());
+    process::run(cmd, stdin, timeout, log)
 }
 
-#[allow(clippy::needless_pass_by_value)]
-fn execute_prompt_action(
-    prompt_text: &str,
-    agent_name: Option<&str>,
-    timeout_seconds: u64,
-    log_file: std::fs::File,
-) -> Result<(Option<i32>, bool)> {
-    let config = load_config()?;
-    let agent_key = agent_name
-        .map(std::string::ToString::to_string)
-        .or(config.default_agent.clone())
-        .context(
-            "No agent specified and no default agent configured.\n\
-             Run: schedx agent add <name> --bin <path>",
-        )?;
+fn build_command(command: &str, shell: bool) -> Result<Command> {
+    if shell {
+        // A login shell, so the profile applies — but profiles tend to reset
+        // PATH, so what the scheduler was set up with goes back in front.
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-lc",
+            r#"__schedx_cmd=$2; PATH="$1:$PATH"; export PATH; set --; eval "$__schedx_cmd""#,
+            "sh",
+            &std::env::var("PATH").unwrap_or_default(),
+            command,
+        ]);
+        return Ok(cmd);
+    }
+    let words = shell_words::split(command)
+        .with_context(|| format!("could not split the command into arguments: {command}"))?;
+    let Some((program, args)) = words.split_first() else {
+        bail!("the command is empty");
+    };
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    Ok(cmd)
+}
 
-    let profile = config.agents.get(&agent_key).with_context(|| {
-        format!(
-            "Agent '{agent_key}' not found in config.\n\
-             Run: schedx agent list"
-        )
-    })?;
-
+fn build_agent_command(
+    text: &str,
+    agent: Option<&str>,
+    config: &AppConfig,
+) -> Result<(Command, Option<String>)> {
+    let name = agent
+        .or(config.default_agent.as_deref())
+        .context("no agent given and no default agent configured. Run: schedx agent detect")?;
+    let profile = config
+        .agents
+        .get(name)
+        .with_context(|| format!("agent '{name}' is not configured. See: schedx agent list"))?;
     let mut cmd = Command::new(&profile.bin);
     cmd.args(&profile.args);
-
-    let stdout_file = log_file.try_clone()?;
-    let stderr_file = log_file.try_clone()?;
-    cmd.stdout(Stdio::from(stdout_file));
-    cmd.stderr(Stdio::from(stderr_file));
-    isolate_child_process(&mut cmd);
-
     if profile.prompt_stdin {
-        cmd.stdin(Stdio::piped());
-    } else {
-        cmd.arg(prompt_text);
-        cmd.stdin(Stdio::null());
+        return Ok((cmd, Some(text.to_string())));
     }
-
-    let mut child = cmd.spawn().context("failed to spawn agent")?;
-
-    if profile.prompt_stdin {
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(prompt_text.as_bytes()).ok();
-            drop(stdin);
-        }
-    }
-
-    let timeout = Duration::from_secs(timeout_seconds);
-    match wait_with_timeout(&mut child, timeout) {
-        Ok(status) => Ok((status.code(), false)),
-        Err(err) if is_timeout_error(&err) => {
-            kill_process(&mut child);
-            Ok((None, true))
-        }
-        Err(err) => Err(err),
-    }
+    cmd.arg(text);
+    Ok((cmd, None))
 }
 
-#[allow(clippy::too_many_lines)]
-fn execute_webhook_action(
-    url: &str,
-    method: crate::model::action::HttpMethod,
-    headers: &[(String, String)],
-    body: Option<&str>,
-    timeout_seconds: u64,
-    mut log_file: std::fs::File,
-) -> Result<(Option<i32>, bool)> {
-    use std::io::Write as _;
-
-    use crate::model::action::HttpMethod;
-
-    let config = load_config()?;
-
-    // Security: validate URL scheme
-    let parsed = url::Url::parse(url).context("invalid webhook URL")?;
-    if parsed.scheme() == "http" && !config.allow_insecure_http {
-        anyhow::bail!(
-            "HTTP webhooks are blocked by default.\n\
-             To allow: schedx config allow_insecure_http true"
-        );
+fn enter_workdir(cmd: &mut Command, workdir: Option<&str>) -> Result<()> {
+    // Jobs without a directory run in the home directory, not in whatever
+    // directory the scheduler happened to start from.
+    let dir = workdir
+        .map(std::path::PathBuf::from)
+        .or_else(dirs::home_dir);
+    if let Some(dir) = dir {
+        if !dir.is_dir() {
+            bail!("working directory does not exist: {}", dir.display());
+        }
+        cmd.current_dir(dir);
     }
-    if parsed.scheme() != "http" && parsed.scheme() != "https" {
-        anyhow::bail!("Only http:// and https:// webhook URLs are supported.");
-    }
-
-    // Build agent with timeout
-    let agent_config = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(timeout_seconds)))
-        .build();
-    let agent: ureq::Agent = agent_config.into();
-
-    // Enforce max body size
-    if let Some(body_str) = body {
-        if body_str.len() > 1_048_576 {
-            anyhow::bail!("Webhook body exceeds maximum size of 1 MiB.");
-        }
-    }
-
-    // Dispatch by method and body presence
-    let response = match (method, body) {
-        (HttpMethod::Get, _) => {
-            let mut req = agent.get(url);
-            for (key, value) in headers {
-                req = req.header(key, value);
-            }
-            req.call()
-        }
-        (HttpMethod::Delete, None) => {
-            let mut req = agent.delete(url);
-            for (key, value) in headers {
-                req = req.header(key, value);
-            }
-            req.call()
-        }
-        (HttpMethod::Post, Some(body_str)) => {
-            let mut req = agent.post(url);
-            for (key, value) in headers {
-                req = req.header(key, value);
-            }
-            req.header("Content-Type", "application/json")
-                .send(body_str)
-        }
-        (HttpMethod::Post, None) => {
-            let mut req = agent.post(url);
-            for (key, value) in headers {
-                req = req.header(key, value);
-            }
-            req.send("")
-        }
-        (HttpMethod::Put, Some(body_str)) => {
-            let mut req = agent.put(url);
-            for (key, value) in headers {
-                req = req.header(key, value);
-            }
-            req.header("Content-Type", "application/json")
-                .send(body_str)
-        }
-        (HttpMethod::Put, None) => {
-            let mut req = agent.put(url);
-            for (key, value) in headers {
-                req = req.header(key, value);
-            }
-            req.send("")
-        }
-        (HttpMethod::Patch, Some(body_str)) => {
-            let mut req = agent.patch(url);
-            for (key, value) in headers {
-                req = req.header(key, value);
-            }
-            req.header("Content-Type", "application/json")
-                .send(body_str)
-        }
-        (HttpMethod::Patch, None) => {
-            let mut req = agent.patch(url);
-            for (key, value) in headers {
-                req = req.header(key, value);
-            }
-            req.send("")
-        }
-        (HttpMethod::Delete, Some(_)) => {
-            // DELETE typically has no body; ignore body
-            let mut req = agent.delete(url);
-            for (key, value) in headers {
-                req = req.header(key, value);
-            }
-            req.call()
-        }
-    };
-
-    match response {
-        Ok(mut resp) => {
-            let status = resp.status().as_u16();
-            let mut body_reader = resp
-                .body_mut()
-                .with_config()
-                .limit(MAX_WEBHOOK_RESPONSE_LOG_BYTES)
-                .reader();
-            let mut body_bytes = Vec::new();
-            let body_read_error = body_reader.read_to_end(&mut body_bytes).err();
-            let body_text = String::from_utf8_lossy(&body_bytes);
-
-            writeln!(log_file, "HTTP {status}").ok();
-            writeln!(log_file, "{body_text}").ok();
-            if let Some(err) = body_read_error {
-                writeln!(log_file, "[response body truncated or unreadable: {err}]").ok();
-            }
-
-            if (200..300).contains(&status) {
-                Ok((Some(0), false))
-            } else {
-                Ok((Some(i32::from(status)), false))
-            }
-        }
-        Err(e) => {
-            writeln!(log_file, "Webhook error: {e}").ok();
-            let is_timeout =
-                e.to_string().contains("timed out") || e.to_string().contains("timeout");
-            if is_timeout {
-                Ok((None, true))
-            } else {
-                Ok((Some(1), false))
-            }
-        }
-    }
-}
-
-fn wait_with_timeout(
-    child: &mut std::process::Child,
-    timeout: Duration,
-) -> Result<std::process::ExitStatus> {
-    let start = std::time::Instant::now();
-    loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok(status);
-        }
-        if start.elapsed() >= timeout {
-            anyhow::bail!("timeout");
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-}
-
-fn is_timeout_error(err: &anyhow::Error) -> bool {
-    err.to_string() == "timeout"
-}
-
-fn kill_process(child: &mut std::process::Child) {
-    #[cfg(unix)]
-    {
-        if let Ok(pid) = i32::try_from(child.id()) {
-            // Best-effort kill of the isolated process group.
-            if pid > 0 {
-                let _ = unsafe { libc::kill(-pid, libc::SIGKILL) };
-            }
-        }
-    }
-
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-#[cfg(unix)]
-fn isolate_child_process(cmd: &mut Command) {
-    use std::os::unix::process::CommandExt;
-
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setpgid(0, 0) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-}
-
-#[cfg(not(unix))]
-fn isolate_child_process(_cmd: &mut Command) {}
-
-/// Append a structured failure line to `~/.schedx/failures.log`.
-fn append_failures_log(
-    job_id: &str,
-    job_name: &str,
-    run_id: &str,
-    status: RunStatus,
-    exit_code: Option<i32>,
-    log_path: &str,
-) {
-    let Ok(home) = paths::schedx_home() else {
-        return;
-    };
-    let path = home.join("failures.log");
-    let now = Utc::now().to_rfc3339();
-    let display_name = if job_name.is_empty() {
-        job_id
-    } else {
-        job_name
-    };
-    let exit_str = exit_code.map_or_else(String::new, |c| format!(" exit_code={c}"));
-    let line = format!(
-        "[{now}] FAILED job=\"{display_name}\" id={job_id} run={run_id} status={status}{exit_str} log={log_path}\n"
-    );
-    let _ = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .and_then(|mut f| {
-            use std::io::Write as _;
-            f.write_all(line.as_bytes())
-        });
-}
-
-/// Spawn `schedx _exec-fallback` as a detached subprocess after a failed run.
-fn spawn_fallback(
-    job_id: &str,
-    run_id: &str,
-    status: RunStatus,
-    exit_code: Option<i32>,
-    log_path: &str,
-    scheduled_for: DateTime<Utc>,
-) -> Result<()> {
-    // Always append to failures.log
-    let job_name = state::load_job(job_id)?
-        .and_then(|j| j.name.clone())
-        .unwrap_or_default();
-    append_failures_log(job_id, &job_name, run_id, status, exit_code, log_path);
-
-    // Resolve the absolute log path
-    let abs_log_path = paths::schedx_home().map_or_else(
-        |_| log_path.to_string(),
-        |h| h.join(log_path).to_string_lossy().to_string(),
-    );
-
-    // Spawn _exec-fallback as detached process
-    let schedx_bin = std::env::current_exe().context("could not determine schedx binary path")?;
-    let exit_code_str = exit_code.map_or_else(String::new, |c| c.to_string());
-    let mut cmd = Command::new(schedx_bin);
-    cmd.args([
-        "_exec-fallback",
-        job_id,
-        "--failed-run-id",
-        run_id,
-        "--failed-status",
-        status.as_str(),
-        "--failed-exit-code",
-        &exit_code_str,
-        "--failed-log-path",
-        &abs_log_path,
-        "--failed-scheduled-for",
-        &scheduled_for.to_rfc3339(),
-    ]);
-    cmd.stdin(std::process::Stdio::null());
-    cmd.stdout(std::process::Stdio::null());
-    cmd.stderr(std::process::Stdio::null());
-    detach_fallback_process(&mut cmd);
-    cmd.spawn()
-        .with_context(|| format!("failed to spawn _exec-fallback for job {job_id}"))?;
     Ok(())
 }
 
-#[cfg(unix)]
-fn detach_fallback_process(cmd: &mut Command) {
-    use std::os::unix::process::CommandExt;
+/// Store the result on the job. Returns the length of the failure streak.
+fn record_result(record: &RunRecord, interrupted: bool) -> Result<u32> {
+    let mut streak = 0;
+    let _lock = FileLock::state()?;
+    state::update_state(|s| {
+        if let Some(job) = s.jobs.get_mut(&record.job_id) {
+            apply_result(job, record, interrupted);
+            streak = job.consecutive_failures;
+        }
+        Ok(())
+    })?;
+    Ok(streak)
+}
 
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
+fn apply_result(job: &mut Job, record: &RunRecord, interrupted: bool) {
+    job.run_count += 1;
+    job.updated_at = record.finished_at;
+    job.last_run = Some(LastRun::from(record));
+    if record.status.is_failure() {
+        job.consecutive_failures = job.consecutive_failures.saturating_add(1);
+    } else if record.status == RunStatus::Success {
+        job.consecutive_failures = 0;
+    }
+
+    // A manual run is extra: the schedule carries on as if nothing happened.
+    if record.trigger != Trigger::Scheduled {
+        return;
+    }
+    if job
+        .in_flight
+        .as_ref()
+        .is_some_and(|claim| claim.run_id == record.run_id)
+    {
+        job.in_flight = None;
+    }
+    let retry_later = interrupted && job.consecutive_failures < MAX_LOST_ONE_SHOT_RUNS;
+    if job.is_one_shot() {
+        // The schedule may have been edited while this run was in progress.
+        let same_time = matches!(
+            job.schedule,
+            crate::model::schedule::JobSchedule::OneShot { fire_at } if fire_at == record.scheduled_for
+        );
+        if same_time && !retry_later {
+            job.last_scheduled_at = Some(record.scheduled_for);
+            job.status = JobStatus::Completed;
+            job.completed_at = Some(record.finished_at);
+        }
+    } else {
+        job.last_scheduled_at = job.last_scheduled_at.max(Some(record.scheduled_for));
     }
 }
 
-#[cfg(not(unix))]
-fn detach_fallback_process(_cmd: &mut Command) {}
+/// Write `failures.log` and start the `on_failure` command, if any. Never
+/// fails the run itself.
+pub fn report_failure(record: &RunRecord, streak: u32) {
+    if let Err(e) = append_failures_log(record) {
+        eprintln!("could not write failures.log: {e:#}");
+    }
+    let has_fallback = load_config_or_default().on_failure.is_some()
+        || state::load_job(&record.job_id)
+            .ok()
+            .flatten()
+            .is_some_and(|job| job.on_failure.is_some());
+    if !has_fallback {
+        return;
+    }
+    let args = [
+        "_exec-fallback",
+        &record.job_id,
+        "--failed-run-id",
+        &record.run_id,
+        "--failure-streak",
+        &streak.to_string(),
+    ];
+    if let Err(e) = process::spawn_detached(&args) {
+        eprintln!("could not start on_failure command: {e:#}");
+    }
+}
 
-/// Execute a fallback command for a failed job. Called from the `_exec-fallback` hidden command.
-pub fn exec_fallback(
-    job_id: &str,
-    failed_run_id: &str,
-    failed_status: &str,
-    failed_exit_code: &str,
-    failed_log_path: &str,
-    failed_scheduled_for: &str,
-) -> Result<bool> {
-    let config = load_config()?;
+fn append_failures_log(record: &RunRecord) -> Result<()> {
+    use std::io::Write as _;
+    let mut file = logger::open_rotating(&paths::schedx_home()?.join("failures.log"))?;
+    let exit = record
+        .exit_code
+        .map_or_else(String::new, |c| format!(" exit_code={c}"));
+    writeln!(
+        file,
+        "[{}] FAILED job={:?} id={} run={} status={}{exit} log={}",
+        record.finished_at.to_rfc3339(),
+        record.job_name.as_deref().unwrap_or(&record.job_id),
+        record.job_id,
+        record.run_id,
+        record.status,
+        record.log_path,
+    )?;
+    Ok(())
+}
 
-    // Resolve fallback command: per-job > global config > None
+/// Run the `on_failure` command for a failed run (`_exec-fallback`).
+pub fn execute_fallback(job_id: &str, failed_run_id: &str, streak: u32) -> Result<()> {
+    let config = load_config_or_default();
     let job = state::load_job(job_id)?;
-    let (fallback_cmd, fallback_shell) = if let Some(ref j) = job {
-        if j.on_failure.is_some() {
-            (j.on_failure.clone(), j.on_failure_shell)
-        } else {
-            (config.on_failure.clone(), config.on_failure_shell)
-        }
-    } else {
-        (config.on_failure.clone(), config.on_failure_shell)
+    // The job's own command wins over the global one.
+    let own = job
+        .as_ref()
+        .and_then(|j| Some((j.on_failure.clone()?, j.on_failure_shell)));
+    let global = config
+        .on_failure
+        .clone()
+        .map(|command| (command, config.on_failure_shell));
+    let Some((command, shell)) = own.or(global) else {
+        return Ok(());
     };
-
-    let Some(command) = fallback_cmd else {
-        return Ok(true);
-    };
-
-    // Concurrency check: count active fallback lock files
-    let locks_dir = paths::locks_dir()?;
-    let active_fallbacks = std::fs::read_dir(&locks_dir)
-        .map(|entries| {
-            entries
-                .filter_map(Result::ok)
-                .filter(|e| {
-                    e.file_name()
-                        .to_str()
-                        .is_some_and(|n| n.starts_with("fallback-"))
-                })
-                .count()
-        })
-        .unwrap_or(0);
-
-    if active_fallbacks >= usize::try_from(config.max_concurrent_fallbacks).unwrap_or(10) {
-        eprintln!(
-            "Fallback skipped for job {job_id}: max concurrent fallbacks ({}) reached.",
+    let Some(_slot) = FileLock::try_slot("fallback", config.max_concurrent_fallbacks)? else {
+        bail!(
+            "on_failure of job {job_id} not started: {} others are running (max_concurrent_fallbacks)",
             config.max_concurrent_fallbacks
         );
-        return Ok(true);
-    }
-
-    // Acquire a fallback lock
-    let fallback_lock_path = locks_dir.join(format!("fallback-{failed_run_id}.lock"));
-    let _fallback_lock = FileLock::acquire_non_blocking_path(&fallback_lock_path)?;
+    };
+    let failed = history::find_record(job_id, failed_run_id)?
+        .with_context(|| format!("no record of failed run {failed_run_id}"))?;
 
     let run_id = new_run_id();
-    let (log_file, log_rel_path) = logger::create_log_file(job_id, &run_id)?;
+    let max_bytes = u64::from(config.max_log_mb) * 1024 * 1024;
+    let mut log = RunLog::create(job_id, &run_id, max_bytes, false)?;
     let started_at = Utc::now();
-
-    // Build stripped environment
-    let job_name = job
-        .as_ref()
-        .and_then(|j| j.name.clone())
-        .unwrap_or_default();
-
-    let env_vars = [
-        ("PATH", std::env::var("PATH").unwrap_or_default()),
-        ("HOME", std::env::var("HOME").unwrap_or_default()),
-        ("SHELL", std::env::var("SHELL").unwrap_or_default()),
-        ("TERM", std::env::var("TERM").unwrap_or_default()),
-        ("SCHEDX_FAILED_JOB_ID", job_id.to_string()),
-        ("SCHEDX_FAILED_JOB_NAME", job_name),
-        ("SCHEDX_FAILED_RUN_ID", failed_run_id.to_string()),
-        ("SCHEDX_FAILED_STATUS", failed_status.to_string()),
-        ("SCHEDX_FAILED_EXIT_CODE", failed_exit_code.to_string()),
-        ("SCHEDX_FAILED_LOG_PATH", failed_log_path.to_string()),
-        (
-            "SCHEDX_FAILED_SCHEDULED_FOR",
-            failed_scheduled_for.to_string(),
+    let ending = build_command(&command, shell).and_then(|mut cmd| {
+        fallback_environment(&mut cmd, &failed, streak)?;
+        process::run(cmd, None, FALLBACK_TIMEOUT, &mut log)
+    });
+    let (status, exit_code, error) = match ending {
+        Ok(Ending::Exited(0)) => (RunStatus::Success, Some(0), None),
+        Ok(Ending::Exited(code)) => (RunStatus::Failed, Some(code), None),
+        Ok(Ending::TimedOut) => (
+            RunStatus::Timeout,
+            None,
+            Some("exceeded the 60s limit for on_failure commands".to_string()),
         ),
-    ];
-
-    // Execute the fallback command
-    let result = execute_fallback_command(&command, fallback_shell, &env_vars, log_file);
-
-    let finished_at = Utc::now();
-    let (status, exit_code) = match &result {
-        Ok((code, timed_out)) => {
-            if *timed_out {
-                (RunStatus::Timeout, *code)
-            } else if code == &Some(0) {
-                (RunStatus::Success, *code)
-            } else {
-                (RunStatus::Failed, *code)
-            }
-        }
-        Err(_) => (RunStatus::InternalError, None),
+        Ok(Ending::Stopped) => (RunStatus::Cancelled, None, None),
+        Err(e) => (RunStatus::InternalError, None, Some(format!("{e:#}"))),
     };
+    if let Some(message) = &error {
+        log.note(message);
+    }
+    log.finish();
 
-    // Parse the scheduled_for timestamp for the record
-    let scheduled_for_dt = chrono::DateTime::parse_from_rfc3339(failed_scheduled_for)
-        .map(|dt| dt.to_utc())
-        .unwrap_or(started_at);
-
-    // Record in history
-    let record = RunRecord {
+    history::append_record(&RunRecord {
         run_id,
         job_id: job_id.to_string(),
+        job_name: failed.job_name,
         trigger: Trigger::Fallback,
-        scheduled_for: scheduled_for_dt,
+        scheduled_for: failed.scheduled_for,
         started_at,
-        finished_at,
+        finished_at: Utc::now(),
         status,
         exit_code,
-        log_path: log_rel_path,
+        log_path: log.relative_path.clone(),
         failed_run_id: Some(failed_run_id.to_string()),
-        error_message: None,
-    };
-    history::append_record(&record)?;
-
-    Ok(true)
+        error_message: error,
+        attempts: 1,
+    })
 }
 
-const FALLBACK_TIMEOUT_SECONDS: u64 = 60;
-
-#[allow(clippy::needless_pass_by_value)]
-fn execute_fallback_command(
-    command: &str,
-    shell: bool,
-    env_vars: &[(&str, String)],
-    log_file: std::fs::File,
-) -> Result<(Option<i32>, bool)> {
-    let mut cmd = if shell {
-        let mut c = Command::new("/bin/sh");
-        c.args(["-lc", command]);
-        c
+/// A clean environment: only what a notifier needs, never the secrets that
+/// may be set for the job itself.
+fn fallback_environment(cmd: &mut Command, failed: &RunRecord, streak: u32) -> Result<()> {
+    const KEEP: &[&str] = &[
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "TERM",
+        "LANG",
+        "TMPDIR",
+        // Desktop notifications.
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "XDG_RUNTIME_DIR",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "SCHEDX_HOME",
+    ];
+    let home = paths::schedx_home()?;
+    let log_path = if failed.log_path.is_empty() {
+        String::new()
     } else {
-        let argv = shell_words::split(command)
-            .with_context(|| format!("failed to parse fallback command: {command}"))?;
-        if argv.is_empty() {
-            anyhow::bail!("empty fallback command");
-        }
-        let mut c = Command::new(&argv[0]);
-        if argv.len() > 1 {
-            c.args(&argv[1..]);
-        }
-        c
+        home.join(&failed.log_path).to_string_lossy().into_owned()
     };
-
-    // Stripped environment: clear all, then set only what we allow
     cmd.env_clear();
-    for (key, value) in env_vars {
-        cmd.env(key, value);
-    }
-
-    let stdout_file = log_file.try_clone()?;
-    let stderr_file = log_file.try_clone()?;
-    cmd.stdout(Stdio::from(stdout_file));
-    cmd.stderr(Stdio::from(stderr_file));
-    isolate_child_process(&mut cmd);
-
-    let mut child = cmd.spawn().context("failed to spawn fallback command")?;
-
-    let timeout = Duration::from_secs(FALLBACK_TIMEOUT_SECONDS);
-    match wait_with_timeout(&mut child, timeout) {
-        Ok(status) => Ok((status.code(), false)),
-        Err(err) if is_timeout_error(&err) => {
-            kill_process(&mut child);
-            Ok((None, true))
+    for key in KEEP {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
         }
-        Err(err) => Err(err),
+    }
+    cmd.env("SCHEDX_FAILED_JOB_ID", &failed.job_id)
+        .env(
+            "SCHEDX_FAILED_JOB_NAME",
+            failed.job_name.as_deref().unwrap_or_default(),
+        )
+        .env("SCHEDX_FAILED_RUN_ID", &failed.run_id)
+        .env("SCHEDX_FAILED_STATUS", failed.status.as_str())
+        .env(
+            "SCHEDX_FAILED_EXIT_CODE",
+            failed.exit_code.map_or_else(String::new, |c| c.to_string()),
+        )
+        .env(
+            "SCHEDX_FAILED_ERROR",
+            failed.error_message.as_deref().unwrap_or_default(),
+        )
+        .env("SCHEDX_FAILED_LOG_PATH", log_path)
+        .env("SCHEDX_FAILED_STREAK", streak.to_string())
+        .env(
+            "SCHEDX_FAILED_SCHEDULED_FOR",
+            failed.scheduled_for.to_rfc3339(),
+        );
+    if home.is_dir() {
+        cmd.current_dir(dirs::home_dir().unwrap_or(home));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_delay_doubles_up_to_an_hour() {
+        assert_eq!(retry_delay(30, 1), 30);
+        assert_eq!(retry_delay(30, 2), 60);
+        assert_eq!(retry_delay(30, 4), 240);
+        assert_eq!(retry_delay(30, 30), 3_600);
+        assert_eq!(retry_delay(7_200, 3), 7_200);
+        assert_eq!(retry_delay(0, 5), 0);
     }
 }
