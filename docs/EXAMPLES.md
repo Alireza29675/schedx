@@ -227,7 +227,8 @@ schedx add "every 30m" \
 
 # Fetch exchange rates daily at 6am
 schedx add "0 6 * * *" \
-  --webhook https://api.exchangerate.host/latest?base=USD \
+  --webhook "https://allratestoday.com/api/compat/exchangerate-host/latest?base=USD" \
+  --method GET \
   --name "fx-rates" --tag data
 
 # Rotate application logs weekly on Sunday at 3am
